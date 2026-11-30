@@ -23,6 +23,10 @@ path = "src/bin/twc_validate.rs"
 name = "nowcast-replay"
 path = "src/bin/nowcast_replay.rs"
 
+[[bin]]
+name = "fairvalue-replay"
+path = "src/bin/fairvalue_replay.rs"
+
 [dependencies]
 weather-config = { path = "../weather-config" }
 weather-forecast = { path = "../weather-forecast" }

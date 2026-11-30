@@ -52,7 +52,13 @@ ecmwf_refresh_interval_secs = 1800
 # including the middle between bins, is priced from that distribution.
 # Every bracket has to beat the ask by min_edge after fees and stay
 # inside the price band. A probability near 0 or 1 does not skip the band.
-# `sigma_source` is "nowcast". Refresh cadence matches the NWS edge cache.
+# Minute coverage under 0.50 skips the nowcast (the forecast prior
+# stands). Coverage under 0.80 widens the open tail. The nowcast is then
+# Platt-scaled and shrunk toward the market mid using the constants in
+# `weather_pricing::PUBLISHED`, which were fit before 2026-11-16. A
+# residual inside the disagreement threshold is not traded.
+# `sigma_source` is "nowcast_calibrated". Refresh cadence matches the
+# NWS edge cache.
 intraday_lock_enabled = true
 metar_refresh_interval_secs = 300
 

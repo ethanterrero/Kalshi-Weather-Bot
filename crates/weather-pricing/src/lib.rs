@@ -26,11 +26,17 @@
 //! horizon in days. Future work: per-city, per-season σ, and an ensemble
 //! source (GEFS / ECMWF open data) to replace the fixed σ entirely.
 
+mod calibrate;
 mod nowcast;
 
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 
+pub use calibrate::{
+    apply_platt, blend_toward_market, calibrate_yes, classify_coverage, ensemble_prior,
+    fit_market_shrink, fit_platt, mean_bias, residual_clears, Calibration, CoverageClass, PlattMap,
+    COVERAGE_SKIP, COVERAGE_WIDEN, PUBLISHED,
+};
 pub use nowcast::{
     hour_into_window, nowcast_yes_probability, p_extreme_is_final, price_nowcast,
     uncertainty_remaining, NowcastObs, NowcastQuote, NOWCAST_DETERMINED_PROBABILITY,
@@ -108,6 +114,10 @@ pub const SIGMA_SOURCE_GEFS_ECMWF_BLEND: &str = "gefs_ecmwf_blend";
 /// these rows — the lock is monotone, so there is no remaining noise
 /// for σ to describe.
 pub const SIGMA_SOURCE_METAR_LOCK: &str = "metar_lock";
+/// Same-day nowcast after the frozen Platt map and the shrink toward
+/// the market mid. The raw nowcast, before that step, stays
+/// [`SIGMA_SOURCE_NOWCAST`].
+pub const SIGMA_SOURCE_NOWCAST_CALIBRATED: &str = "nowcast_calibrated";
 
 /// Probability we stamp on a locked YES — slightly below 1.0 to leave
 /// a sliver of room for late QC revision or a settlement-rule edge case.

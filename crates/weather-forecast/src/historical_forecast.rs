@@ -68,12 +68,15 @@ impl HistoricalForecast {
         self.daily_extreme(start, end, false)
     }
 
-    fn daily_extreme(
+    /// Unrounded hourly extreme inside `[window_start, window_end)`.
+    /// Bias correction uses this, not the integer, so a 0.4°F error is
+    /// not thrown away before the mean is taken.
+    pub fn window_extreme_f(
         &self,
         window_start: DateTime<Utc>,
         window_end: DateTime<Utc>,
         take_max: bool,
-    ) -> Option<i32> {
+    ) -> Option<f64> {
         let mut extreme: Option<f64> = None;
         for (i, t) in self.times.iter().enumerate() {
             if *t < window_start || *t >= window_end {
@@ -88,9 +91,19 @@ impl HistoricalForecast {
                 (Some(prev), false) => prev.min(temp),
             });
         }
+        extreme
+    }
+
+    fn daily_extreme(
+        &self,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        take_max: bool,
+    ) -> Option<i32> {
         // Round to nearest integer; CLI extremes are integer °F so the
         // comparison space is integer.
-        extreme.map(|t| t.round() as i32)
+        self.window_extreme_f(window_start, window_end, take_max)
+            .map(|t| t.round() as i32)
     }
 }
 
@@ -161,8 +174,22 @@ impl HistoricalForecastClient {
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<HistoricalForecast, HistoricalForecastError> {
+        self.fetch_model(lat, lon, start, end, "gfs_seamless").await
+    }
+
+    /// Same archive as [`Self::fetch_range`], for one Open-Meteo model id
+    /// (`gfs_seamless`, `ecmwf_ifs025`, `gfs_hrrr`). The JSON shape is the
+    /// same deterministic hourly series.
+    pub async fn fetch_model(
+        &self,
+        lat: f64,
+        lon: f64,
+        start: NaiveDate,
+        end: NaiveDate,
+        model: &str,
+    ) -> Result<HistoricalForecast, HistoricalForecastError> {
         let url = format!(
-            "{}/v1/forecast?latitude={}&longitude={}&start_date={}&end_date={}&hourly=temperature_2m&temperature_unit=fahrenheit&models=gfs_seamless&timezone=GMT",
+            "{}/v1/forecast?latitude={}&longitude={}&start_date={}&end_date={}&hourly=temperature_2m&temperature_unit=fahrenheit&models={model}&timezone=GMT",
             self.base_url, lat, lon, start, end
         );
         let resp = self.http.get(&url).send().await?;

@@ -358,6 +358,7 @@ async fn main() -> Result<()> {
                 dense: extreme.dense,
                 forecast_mu_f: mu as f64,
                 forecast_sigma_f: sigma_for_horizon(0),
+                coverage: extreme.coverage,
             };
             let probability = nowcast_yes_probability(threshold, &obs);
             let prior = forecast_yes_probability(mu, threshold, sigma_for_horizon(0));

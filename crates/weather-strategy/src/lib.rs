@@ -97,6 +97,12 @@ pub enum NoTradeReason {
         age_secs: i64,
         lockout_secs: i64,
     },
+    /// The calibrated probability is too close to the market mid to pay
+    /// the fee. The threshold is learned off the test window.
+    ResidualBelowThreshold {
+        residual: Decimal,
+        min: Decimal,
+    },
 }
 
 impl std::fmt::Display for NoTradeReason {
@@ -123,6 +129,13 @@ impl std::fmt::Display for NoTradeReason {
                     f,
                     "NWS forecast issued {}s ago, inside {}s lockout",
                     age_secs, lockout_secs
+                )
+            }
+            NoTradeReason::ResidualBelowThreshold { residual, min } => {
+                write!(
+                    f,
+                    "calibrated residual {} is below the disagreement threshold {}",
+                    residual, min
                 )
             }
         }

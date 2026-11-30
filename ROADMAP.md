@@ -170,7 +170,15 @@ ensemble dispersion is where most of the model's edge will come from.
   middle between bins — is the mass of a remainder-of-day distribution.
   Rows stamp `sigma_source = "nowcast"`. The NWS-update lockout does
   not apply once the nowcast is pricing. The price band still applies:
-  a probability near 0 or 1 does not skip it.
+  a probability near 0 or 1 does not skip it. A later pass bias-corrects
+  the GFS/ECMWF/HRRR hourly prior per station, Platt-scales the nowcast,
+  and shrinks it toward the market mid. Those weights are fit before
+  2026-11-16. Minute coverage under 50% skips the nowcast; under 80%
+  widens it. The traded number is the residual, and only when it clears
+  a disagreement threshold learned on 11–15 Nov. That validation book
+  was negative at every threshold with enough fills, so the frozen
+  policy does not trade the residual. The blend ties the market mid on
+  16–29 Nov and does not beat it after fees.
 - [ ] **Forecast cache abstraction.** Today `weather-bot::ForecastCache`
   and `EnsembleCache` are two parallel `HashMap<city_code, ...>` stores.
 

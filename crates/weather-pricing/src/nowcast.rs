@@ -17,7 +17,10 @@
 //! (center 07:00 LST). A temperature that has already fallen well off the
 //! running high (or risen well off the running low) pulls `p_final` up.
 //! A morning high cannot lock, and a sparse METAR-only sample cannot
-//! lock as tightly as a 1-minute 5-minute mean.
+//! lock as tightly as a 1-minute 5-minute mean. A minute file that
+//! covers less than half the elapsed climate day is not trusted: the
+//! caller skips the trade. Coverage under 80% widens the open tail
+//! and caps `p_final`.
 //!
 //! Every bracket — tails and the middle between bins — is the mass of
 //! this distribution on its integers. There is no separate YES-only lock.
@@ -27,7 +30,7 @@ use rust_decimal::Decimal;
 
 use weather_types::{lookup_city, TempStat, ThresholdDirection, WeatherThreshold};
 
-use crate::{normal_cdf, ModelPricing, PricingError};
+use crate::{normal_cdf, ModelPricing, PricingError, COVERAGE_SKIP, COVERAGE_WIDEN};
 
 /// JSONL tag for a same-day observation nowcast.
 pub const SIGMA_SOURCE_NOWCAST: &str = "nowcast";
@@ -59,6 +62,9 @@ pub struct NowcastObs {
     /// Forecast σ, °F. Ensemble width live; the settlement-day static
     /// table when the replay has only a deterministic prior.
     pub forecast_sigma_f: f64,
+    /// Fraction of elapsed climate-day minutes that have a sample.
+    /// See [`crate::classify_coverage`].
+    pub coverage: f64,
 }
 
 /// Priced nowcast for one bracket.
@@ -129,8 +135,15 @@ pub fn p_extreme_is_final(stat: TempStat, obs: &NowcastObs) -> f64 {
     if gap_to_next < 0.30 {
         p *= 0.45 + gap_to_next;
     }
-    if obs.hour_lst >= 23.5 {
+    // The day is over only if we actually saw it. A gap through the
+    // afternoon is not a finished high.
+    if obs.hour_lst >= 23.5 && obs.coverage >= COVERAGE_WIDEN {
         p = p.max(0.995);
+    }
+    if obs.coverage < COVERAGE_SKIP {
+        p = p.min(0.40);
+    } else if obs.coverage < COVERAGE_WIDEN {
+        p = p.min(0.70);
     }
     p.clamp(0.0, 0.995)
 }
@@ -193,8 +206,14 @@ pub fn price_nowcast(
 
 fn open_component(stat: TempStat, obs: &NowcastObs) -> (f64, f64) {
     let u = uncertainty_remaining(stat, obs.hour_lst);
-    let sigma =
-        obs.forecast_sigma_f.max(0.8) * u.sqrt().max(0.20) + if obs.dense { 0.45 } else { 1.15 };
+    let gap_sigma = if obs.coverage < COVERAGE_WIDEN {
+        (COVERAGE_WIDEN - obs.coverage).max(0.0) * 6.0
+    } else {
+        0.0
+    };
+    let sigma = obs.forecast_sigma_f.max(0.8) * u.sqrt().max(0.20)
+        + if obs.dense { 0.45 } else { 1.15 }
+        + gap_sigma;
     let mu = match stat {
         TempStat::DailyHigh if obs.forecast_mu_f > obs.rounded_f as f64 => obs.forecast_mu_f,
         TempStat::DailyHigh => obs.rounded_f as f64 + 0.45,
@@ -249,6 +268,7 @@ mod tests {
             dense: true,
             forecast_mu_f: forecast,
             forecast_sigma_f: 1.6,
+            coverage: 1.0,
         }
     }
 
@@ -344,6 +364,7 @@ mod tests {
             dense: true,
             forecast_mu_f: 48.0,
             forecast_sigma_f: 1.6,
+            coverage: 1.0,
         };
         let at_or_below = threshold(TempStat::DailyLow, ThresholdDirection::AtOrBelow, 51, None);
         let still_falling = threshold(TempStat::DailyLow, ThresholdDirection::AtOrBelow, 48, None);
@@ -390,5 +411,31 @@ mod tests {
             + nowcast_yes_probability(&bin, &obs)
             + nowcast_yes_probability(&above, &obs);
         assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+    }
+
+    #[test]
+    fn a_gappy_minute_file_does_not_lock_the_evening_high() {
+        let mut seen = high_obs(18.0, 70, 66.0, 68.0);
+        seen.coverage = 1.0;
+        let mut gappy = seen;
+        gappy.coverage = 0.30;
+        let p_seen = p_extreme_is_final(TempStat::DailyHigh, &seen);
+        let p_gap = p_extreme_is_final(TempStat::DailyHigh, &gappy);
+        assert!(p_seen > 0.8, "{p_seen}");
+        assert!(p_gap <= 0.40, "a 30% file must not lock, got {p_gap}");
+        // The high is still at least 70: we saw it. What the gap can hide
+        // is a hotter hour, so the bracket above the running integer has
+        // to stay alive.
+        let above = threshold(TempStat::DailyHigh, ThresholdDirection::AtOrAbove, 72, None);
+        let p_above_seen = nowcast_yes_probability(&above, &seen);
+        let p_above_gap = nowcast_yes_probability(&above, &gappy);
+        assert!(
+            p_above_gap > p_above_seen,
+            "gap {p_above_gap} should exceed the complete-file tail {p_above_seen}"
+        );
+        assert!(
+            p_above_gap > 0.15,
+            "missed minutes can still hide a higher high, got {p_above_gap}"
+        );
     }
 }

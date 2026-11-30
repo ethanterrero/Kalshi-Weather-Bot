@@ -6,8 +6,9 @@
 //! field. Any drift = a station-table or ticker-parser bug, and silently
 //! invalidates every metric the replay binary prints.
 //!
-//! Default series list is the bot's v1 hard-coded set: NY/CHI/LAX/MIA/AUS
-//! × HIGH/LOW = 10 series. Override with `--series KXHIGHNY,KXLOWLAX`.
+//! Default series list is every station in `weather_types::cities`,
+//! including legacy `KXLOW*` tickers and the live `KXLOWT*` replacements.
+//! Override with `--series KXHIGHNY,KXLOWTLAX`.
 //!
 //! Example:
 //!
@@ -22,20 +23,16 @@ use weather_backtest::{
 };
 use weather_forecast::IemCliClient;
 use weather_scanner::KalshiClient;
-use weather_types::lookup_city;
+use weather_types::{all_mapped_series, lookup_city};
 
-const DEFAULT_SERIES: &[&str] = &[
-    "KXHIGHNY",
-    "KXLOWNY",
-    "KXHIGHCHI",
-    "KXLOWCHI",
-    "KXHIGHLAX",
-    "KXLOWLAX",
-    "KXHIGHMIA",
-    "KXLOWMIA",
-    "KXHIGHAUS",
-    "KXLOWAUS",
-];
+fn default_series() -> Vec<String> {
+    // Every station-mapped series, including legacy KXLOW* tickers that
+    // currently have no open markets and the live KXLOWT* replacements.
+    all_mapped_series()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,7 +58,7 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let series: Vec<String> = if args.series.is_empty() {
-        DEFAULT_SERIES.iter().map(|s| s.to_string()).collect()
+        default_series()
     } else {
         args.series
     };

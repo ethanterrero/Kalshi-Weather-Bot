@@ -92,7 +92,10 @@ impl KalshiConfig {
     /// Base URL for the Kalshi REST API matching `env`.
     pub fn base_url(&self) -> &'static str {
         match self.env.as_str() {
-            "prod" => "https://trading-api.kalshi.com/trade-api/v2",
+            // trading-api.kalshi.com now answers with a move notice. The
+            // public trade API, including market metadata, is served from
+            // the elections host. Order placement stays behind never_send.
+            "prod" => "https://api.elections.kalshi.com/trade-api/v2",
             _ => "https://demo-api.kalshi.co/trade-api/v2",
         }
     }
@@ -181,10 +184,20 @@ fn default_metar_refresh_secs() -> u64 {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScannerConfig {
     pub refresh_interval_secs: u64,
-    /// Full Kalshi series tickers to track (e.g. `KXHIGHNY`, `KXLOWCHI`).
+    /// When true (the default), each refresh asks Kalshi `/series` for every
+    /// open daily city high/low temperature series and trades the ones we
+    /// can map to a station. `series_tickers` is the fallback used when
+    /// discovery fails or this flag is false.
+    #[serde(default = "default_discover_daily_temperature")]
+    pub discover_daily_temperature: bool,
+    /// Full Kalshi series tickers to track (e.g. `KXHIGHNY`, `KXLOWTCHI`).
     /// Kalshi's `?series_ticker=` filter requires exact match, not a prefix.
     #[serde(default)]
     pub series_tickers: Vec<String>,
+}
+
+fn default_discover_daily_temperature() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]

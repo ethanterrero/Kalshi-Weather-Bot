@@ -1,5 +1,6 @@
 [kalshi]
-# "demo" → demo-api.kalshi.co (paper-trade), "prod" → trading-api.kalshi.com.
+# "demo" → demo-api.kalshi.co (paper-trade), "prod" → api.elections.kalshi.com.
+# trading-api.kalshi.com now redirects callers to the elections host.
 # Read from KALSHI_ENV env var if set; this is the default fallback.
 env = "demo"
 
@@ -56,15 +57,38 @@ metar_refresh_interval_secs = 300
 [scanner]
 # How often to refresh the Kalshi market list (seconds).
 refresh_interval_secs = 300
-# Full Kalshi series tickers to track. Kalshi's `?series_ticker=` filter
-# requires the exact series, not a prefix, so we list each city × stat
-# combo we care about. Add more cities as v1 expands.
+# Ask Kalshi which daily high/low series are open, then map each to a
+# station. The list below is only the fallback for when that catalog
+# request fails (or this flag is set false). Live lows are KXLOWT*, not
+# the legacy KXLOW* series, which currently have no open markets.
+discover_daily_temperature = true
+# Full Kalshi series tickers. Kalshi's `?series_ticker=` filter requires
+# the exact series, not a prefix.
 series_tickers = [
-    "KXHIGHNY", "KXLOWNY",
-    "KXHIGHCHI", "KXLOWCHI",
-    "KXHIGHLAX", "KXLOWLAX",
-    "KXHIGHMIA", "KXLOWMIA",
-    "KXHIGHAUS", "KXLOWAUS",
+    "KXHIGHNY", "KXLOWTNYC", "KXLOWNY",
+    "KXHIGHCHI", "KXLOWTCHI", "KXLOWCHI",
+    "KXHIGHLAX", "KXLOWTLAX", "KXLOWLAX",
+    "KXHIGHMIA", "KXLOWTMIA", "KXLOWMIA",
+    "KXHIGHAUS", "KXLOWTAUS", "KXLOWAUS",
+    "KXHIGHTBOS", "KXLOWTBOS",
+    "KXHIGHTNOLA", "KXLOWTNOLA",
+    "KXHIGHTSDF", "KXLOWTSDF",
+    "KXHIGHDEN", "KXLOWTDEN", "KXLOWDEN",
+    "KXHIGHTSAN", "KXLOWTSAN",
+    "KXHIGHTPHX", "KXLOWTPHX",
+    "KXHIGHTDC", "KXLOWTDC",
+    "KXHIGHTSATX", "KXLOWTSATX",
+    "KXHIGHTHOU", "KXLOWTHOU",
+    "KXHIGHTSEA", "KXLOWTSEA",
+    "KXHIGHTOKC", "KXLOWTOKC",
+    "KXHIGHTDAL", "KXLOWTDAL",
+    "KXHIGHTSFO", "KXLOWTSFO",
+    "KXHIGHTEWR", "KXLOWTEWR",
+    "KXHIGHTLV", "KXLOWTLV",
+    "KXHIGHTATL", "KXLOWTATL",
+    "KXHIGHTTTN", "KXLOWTTTN",
+    "KXHIGHPHIL", "KXLOWTPHIL", "KXLOWPHIL",
+    "KXHIGHTMIN", "KXLOWTMIN",
 ]
 
 [strategy]

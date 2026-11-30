@@ -9,7 +9,9 @@
 pub mod cities;
 pub mod tempwindow;
 
-pub use cities::{lookup_city, CitySpec};
+pub use cities::{
+    all_mapped_series, cities, lookup_city, lookup_cli_product, lookup_series, CitySpec,
+};
 pub use tempwindow::{daily_high_window_utc, daily_low_window_utc};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -47,16 +49,22 @@ pub struct KalshiMarket {
 }
 
 /// Threshold-shaped weather contract details parsed out of a `KalshiMarket`.
-/// Examples: high temp ≥ 75°F, low temp ≤ 30°F. v1 only handles temperature.
+/// Tail strikes are `≥ T` / `≤ T`. Ladder middles are inclusive between-bins
+/// (`44° to 45°`): `direction = Between`, `temperature_f` is the low bound,
+/// and `range_high_f` is the high bound.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeatherThreshold {
-    /// City code as Kalshi uses it ("NY", "CHI", "LA", ...).
+    /// Canonical city code from the station table ("NY", "CHI", "DFW", ...).
     pub city: String,
     /// Whether this is a daily HIGH or daily LOW market.
     pub stat: TempStat,
-    /// Threshold direction: YES wins if observed temp is ≥ or ≤ `temperature_f`.
+    /// How YES resolves against the realised integer temperature.
     pub direction: ThresholdDirection,
+    /// Tail strike, or the inclusive low bound of a between-bin.
     pub temperature_f: i32,
+    /// Inclusive high bound when `direction` is [`ThresholdDirection::Between`].
+    #[serde(default)]
+    pub range_high_f: Option<i32>,
     pub date: NaiveDate,
 }
 
@@ -72,6 +80,8 @@ pub enum TempStat {
 pub enum ThresholdDirection {
     AtOrAbove,
     AtOrBelow,
+    /// Inclusive integer range `[temperature_f, range_high_f]`.
+    Between,
 }
 
 /// A point-forecast snapshot pulled from NOAA NWS for a specific lat/lon.

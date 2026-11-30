@@ -38,8 +38,13 @@ pub struct DecisionRecord {
     pub stat: TempStat,
     /// `at_or_above` or `at_or_below` — direction of the YES condition.
     pub direction: ThresholdDirection,
-    /// Strike temperature in °F.
+    /// Strike temperature in °F. For a between-bin this is the inclusive
+    /// low bound; [`DecisionRecord::range_high_f`] is the inclusive high.
     pub strike_temperature_f: i32,
+    /// Inclusive high bound of a between-bin. Absent on tail strikes and
+    /// on JSONL written before between-bins were traded.
+    #[serde(default)]
+    pub range_high_f: Option<i32>,
     /// Settlement date (the climate day Kalshi resolves on, not `ts`).
     pub resolution_date: NaiveDate,
     pub horizon_days: i64,
@@ -105,6 +110,7 @@ pub fn record_from(
         stat: threshold.stat,
         direction: threshold.direction,
         strike_temperature_f: threshold.temperature_f,
+        range_high_f: threshold.range_high_f,
         resolution_date: threshold.date,
         horizon_days: pricing.horizon_days,
         forecast_temp_f: pricing.forecast_temp_f,
@@ -259,6 +265,7 @@ mod tests {
             stat: TempStat::DailyHigh,
             direction: ThresholdDirection::AtOrAbove,
             temperature_f: 75,
+            range_high_f: None,
             date: chrono::NaiveDate::from_ymd_opt(2026, 7, 4).unwrap(),
         }
     }

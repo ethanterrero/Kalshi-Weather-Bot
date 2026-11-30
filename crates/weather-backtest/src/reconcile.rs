@@ -18,7 +18,7 @@ use weather_forecast::CliReport;
 use weather_scanner::{parse_weather_threshold, RawMarket};
 use weather_types::{cities::lookup_city, TempStat, ThresholdDirection};
 
-use crate::realised_yes_for;
+use crate::realised_yes_in_range;
 
 /// How Kalshi settled the market.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,9 +128,10 @@ pub fn reconcile_settled_market(raw: &RawMarket, cli: &[CliReport]) -> Reconcile
         };
     };
 
-    let computed_yes = realised_yes_for(
+    let computed_yes = realised_yes_in_range(
         threshold.direction,
         threshold.temperature_f,
+        threshold.range_high_f,
         realised_temp_f,
     );
     let kalshi_yes = matches!(kalshi_result, KalshiOutcome::Yes);
@@ -227,16 +228,28 @@ mod tests {
     }
 
     #[test]
-    fn skips_between_bin_tickers() {
+    fn between_bin_agrees_when_cli_high_is_inside_the_inclusive_range() {
+        // B64.5 → high in 64..=65. CLI 65 is YES. CLI 66 would be NO.
         let raw = raw_settled("KXHIGHNY-26MAY10-B64.5", "between", Some("yes"));
         let date = NaiveDate::from_ymd_opt(2026, 5, 10).unwrap();
-        let cli_rows = vec![cli("KNYC", date, Some(80), Some(60))];
-        match reconcile_settled_market(&raw, &cli_rows) {
-            ReconcileOutcome::Skipped {
-                reason: SkipReason::UnsupportedTicker,
-                ..
-            } => {}
-            other => panic!("expected UnsupportedTicker skip, got {other:?}"),
+        let outcome = reconcile_settled_market(&raw, &[cli("KNYC", date, Some(65), Some(50))]);
+        match outcome {
+            ReconcileOutcome::Reconciled(r) => {
+                assert!(r.agrees);
+                assert!(r.computed_yes);
+                assert_eq!(r.strike_temperature_f, 64);
+            }
+            other => panic!("expected reconciled between-bin, got {other:?}"),
+        }
+
+        let raw_no = raw_settled("KXHIGHNY-26MAY10-B64.5", "between", Some("no"));
+        let outside = reconcile_settled_market(&raw_no, &[cli("KNYC", date, Some(66), Some(50))]);
+        match outside {
+            ReconcileOutcome::Reconciled(r) => {
+                assert!(r.agrees);
+                assert!(!r.computed_yes);
+            }
+            other => panic!("expected reconciled miss, got {other:?}"),
         }
     }
 

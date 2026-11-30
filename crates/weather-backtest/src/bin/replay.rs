@@ -61,6 +61,13 @@ struct Args {
     /// earlier forecast-driven row.
     #[arg(long)]
     by_opportunity: bool,
+    /// Directory of TWC climate snapshots (`YYYY-MM-DD.json` from
+    /// `twc-validate --collect-dir`). When set, rows whose TWC and CLI
+    /// temperatures disagree are marked untrusted and dropped from the
+    /// headline metrics. Without it, every CLI join is unverified: live
+    /// daily temperature markets settle on The Weather Company, not NWS CLI.
+    #[arg(long)]
+    twc_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -115,13 +122,57 @@ async fn main() -> Result<()> {
     print_trade_execution_outcomes(&rows);
 
     if !args.skip_outcomes {
-        let joined = fetch_and_join_outcomes(&rows).await?;
+        let mut joined = fetch_and_join_outcomes(&rows).await?;
         println!();
         println!("=== Outcome metrics by sigma_source ===");
         println!("joined {} rows with realised CLI outcomes", joined.len());
+        println!(
+            "Live KXHIGH*/KXLOWT* markets settle on The Weather Company (weather.com/kalshi)."
+        );
+        match &args.twc_dir {
+            Some(dir) => {
+                let days = weather_forecast::load_climate_dir(dir)
+                    .with_context(|| format!("reading TWC snapshots in {}", dir.display()))?;
+                weather_backtest::annotate_joined_with_twc(&mut joined, &days);
+                let untrusted = joined.iter().filter(|j| j.trust.is_untrusted()).count();
+                let trusted = joined
+                    .iter()
+                    .filter(|j| matches!(j.trust, weather_backtest::BacktestTrust::Trusted))
+                    .count();
+                println!(
+                    "  TWC snapshots: {} day(s); trusted {trusted}, untrusted {untrusted} (excluded from headline metrics)",
+                    days.len()
+                );
+                for j in joined.iter().filter(|j| {
+                    matches!(
+                        j.trust,
+                        weather_backtest::BacktestTrust::Untrusted("sources_disagree")
+                    )
+                }) {
+                    println!(
+                        "  UNTRUSTED {} {} CLI {}°F disagrees with TWC",
+                        j.row.ticker, j.row.resolution_date, j.realised_temp_f
+                    );
+                }
+            }
+            None => {
+                println!(
+                    "  no --twc-dir: CLI joins are UNVERIFIED. They are not a settlement check. Run `twc-validate` and pass its collect dir to flag disagreements."
+                );
+            }
+        }
 
         let filters_applied = describe_outcome_filters(args.trades_only, args.by_opportunity);
-        let scoped = apply_outcome_filters(&joined, args.trades_only, args.by_opportunity);
+        let trusted_joined: Vec<JoinedDecision> = if args.twc_dir.is_some() {
+            joined
+                .iter()
+                .filter(|j| !j.trust.is_untrusted())
+                .cloned()
+                .collect()
+        } else {
+            joined.clone()
+        };
+        let scoped = apply_outcome_filters(&trusted_joined, args.trades_only, args.by_opportunity);
         if let Some(desc) = filters_applied {
             println!(
                 "  after filters ({desc}): {} rows / opportunities",
@@ -482,6 +533,7 @@ mod tests {
                 row: r,
                 realised_temp_f: 80,
                 realised_yes: true,
+                trust: weather_backtest::BacktestTrust::Unverified,
             }
         };
         let trade_early = mk("KXHIGHNY-26MAY04-T70", "trade", 0);
@@ -541,6 +593,7 @@ mod tests {
             stat: weather_types::TempStat::DailyHigh,
             direction: weather_types::ThresholdDirection::AtOrAbove,
             strike_temperature_f: 70,
+            range_high_f: None,
             resolution_date: NaiveDate::from_ymd_opt(2026, 5, 4).unwrap(),
             horizon_days: 0,
             forecast_temp_f: 72,

@@ -26,8 +26,16 @@
 //! horizon in days. Future work: per-city, per-season σ, and an ensemble
 //! source (GEFS / ECMWF open data) to replace the fixed σ entirely.
 
+mod nowcast;
+
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
+
+pub use nowcast::{
+    hour_into_window, nowcast_yes_probability, p_extreme_is_final, price_nowcast,
+    uncertainty_remaining, NowcastObs, NowcastQuote, NOWCAST_DETERMINED_PROBABILITY,
+    SIGMA_SOURCE_NOWCAST,
+};
 
 use weather_types::{
     daily_high_window_utc, daily_low_window_utc, lookup_city, Forecast, ForecastPeriod, TempStat,
@@ -345,6 +353,12 @@ pub fn sigma_for_horizon(horizon_days: i64) -> f64 {
 }
 
 /// Probability YES resolves true under a Normal(μ, σ²) forecast-error model.
+/// Same Normal model [`price_market`] uses, exposed so a replay can score
+/// the forecast prior against the nowcast on identical brackets.
+pub fn forecast_yes_probability(forecast_mu: i32, threshold: &WeatherThreshold, sigma: f64) -> f64 {
+    yes_probability(forecast_mu, threshold, sigma)
+}
+
 fn yes_probability(forecast_mu: i32, threshold: &WeatherThreshold, sigma: f64) -> f64 {
     if !sigma.is_finite() || sigma <= 0.0 {
         return 0.0;

@@ -616,7 +616,7 @@ pub struct RawSeries {
 /// Subset of fields we consume from Kalshi's `/markets` response.
 /// Prices and volume come back as JSON strings (e.g. `"0.4500"`); we use
 /// `Option` to distinguish missing fields from explicit zero.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RawMarket {
     pub ticker: String,
     pub event_ticker: String,

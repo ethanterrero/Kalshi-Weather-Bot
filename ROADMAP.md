@@ -163,13 +163,14 @@ ensemble dispersion is where most of the model's edge will come from.
   Output rows stamp `sigma_source = "gefs_ecmwf_blend"` when both sources
   are warm, falling back to single-source tags when only one is.
 - [x] **METAR / ASOS observations** for *intra-day* nowcast updates. PRs
-  #30 (NWS METAR client, QC-flag-aware running-extreme aggregator, °C → °F
-  at the boundary) and #31   (intraday lock strategy: when a settlement-day
-  market's running daily-high or daily-low has crossed the strike, override
-  pricing to a near-1.0 `metar_lock` value). NO-side locks fire when the
-  running extreme has already made YES impossible, including between-bins
-  whose cap (high) or floor (low) has been cleared. Confirmed locks bypass
-  the price band and the NWS-update lockout.
+  #30 (NWS METAR client) and #31 (crossed-strike lock) landed the feed.
+  The same-day nowcast replaces that YES/NO lock: 1-minute ASOS is reduced
+  to the 5-minute mean the CLI integer actually uses, METAR T-groups supply
+  tenths when the minute file is stale, and every bracket — tails and the
+  middle between bins — is the mass of a remainder-of-day distribution.
+  Rows stamp `sigma_source = "nowcast"`. The NWS-update lockout does
+  not apply once the nowcast is pricing. The price band still applies:
+  a probability near 0 or 1 does not skip it.
 - [ ] **Forecast cache abstraction.** Today `weather-bot::ForecastCache`
   and `EnsembleCache` are two parallel `HashMap<city_code, ...>` stores.
 

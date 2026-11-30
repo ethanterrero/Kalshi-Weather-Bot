@@ -14,16 +14,18 @@ use tracing::{info, warn};
 use weather_config::{AppConfig, ExecutionMode};
 use weather_executor::{KalshiOrderClient, KalshiSigner, OrderRequest};
 use weather_forecast::{
-    pooled_daily_high_stats, pooled_daily_low_stats, running_high_f, running_low_f,
-    EnsembleForecast, GefsClient, MetarClient, MetarObservation, NwsClient,
+    merge_samples, official_extreme, pooled_daily_high_stats, pooled_daily_low_stats,
+    EnsembleForecast, GefsClient, IemAsosClient, MetarClient, MetarObservation, NwsClient,
+    TempSample,
 };
 use weather_pricing::{
-    price_market_with_lock, price_market_with_sigma, PricingError, SIGMA_SOURCE_ECMWF_ENSEMBLE,
-    SIGMA_SOURCE_GEFS_ECMWF_BLEND, SIGMA_SOURCE_GEFS_ENSEMBLE,
+    hour_into_window, price_market_with_sigma, price_nowcast, NowcastObs, NowcastQuote,
+    PricingError, SIGMA_SOURCE_ECMWF_ENSEMBLE, SIGMA_SOURCE_GEFS_ECMWF_BLEND,
+    SIGMA_SOURCE_GEFS_ENSEMBLE,
 };
 use weather_risk::{RejectReason, RiskDecision, RiskManager};
 use weather_scanner::MarketScanner;
-use weather_strategy::{decide, decide_locked, Decision, FeeModel, NoTradeReason};
+use weather_strategy::{decide, Decision, FeeModel, NoTradeReason};
 use weather_types::{
     daily_high_window_utc, daily_low_window_utc, lookup_city, CitySpec, Forecast, TempStat,
 };
@@ -96,6 +98,9 @@ impl EnsembleSource {
 /// the latter is on the `MetarObservation` itself). One entry per city
 /// covers every same-day market for that city.
 type MetarCache = Arc<RwLock<HashMap<String, (Vec<MetarObservation>, DateTime<Utc>)>>>;
+/// One-minute ASOS samples for one city and climate date. The key is
+/// `"{kalshi_code}:{YYYY-MM-DD}"`.
+type AsosCache = Arc<RwLock<HashMap<String, (Vec<TempSample>, DateTime<Utc>)>>>;
 type IntendedTrades = HashMap<TradeIntentKey, DateTime<Utc>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -139,10 +144,12 @@ async fn main() -> Result<()> {
     ));
     let gefs = Arc::new(GefsClient::open_meteo());
     let metar = Arc::new(MetarClient::nws(config.forecast.user_agent.clone()));
+    let asos = Arc::new(IemAsosClient::iem_default());
     let forecast_cache: ForecastCache = Arc::new(RwLock::new(HashMap::new()));
     let gefs_cache: EnsembleCache = Arc::new(RwLock::new(HashMap::new()));
     let ecmwf_cache: EnsembleCache = Arc::new(RwLock::new(HashMap::new()));
     let metar_cache: MetarCache = Arc::new(RwLock::new(HashMap::new()));
+    let asos_cache: AsosCache = Arc::new(RwLock::new(HashMap::new()));
 
     let decision_logger = Arc::new(DecisionLogger::new(
         config
@@ -198,7 +205,7 @@ async fn main() -> Result<()> {
     info!(
         intraday_lock_enabled = config.forecast.intraday_lock_enabled,
         metar_refresh_secs = config.forecast.metar_refresh_interval_secs,
-        "intraday METAR lock"
+        "intraday nowcast"
     );
 
     if cli.once {
@@ -208,10 +215,12 @@ async fn main() -> Result<()> {
             &nws,
             &gefs,
             &metar,
+            &asos,
             &forecast_cache,
             &gefs_cache,
             &ecmwf_cache,
             &metar_cache,
+            &asos_cache,
             &config,
             &decision_logger,
             &mut risk,
@@ -245,10 +254,12 @@ async fn main() -> Result<()> {
     let nws_for_strat = nws.clone();
     let gefs_for_strat = gefs.clone();
     let metar_for_strat = metar.clone();
+    let asos_for_strat = asos.clone();
     let cache_for_strat = forecast_cache.clone();
     let gefs_for_loop = gefs_cache.clone();
     let ecmwf_for_loop = ecmwf_cache.clone();
     let metar_for_loop = metar_cache.clone();
+    let asos_for_loop = asos_cache.clone();
     let logger_for_strat = decision_logger.clone();
     tokio::spawn(async move {
         let mut intended_trades: IntendedTrades = HashMap::new();
@@ -262,10 +273,12 @@ async fn main() -> Result<()> {
                 &nws_for_strat,
                 &gefs_for_strat,
                 &metar_for_strat,
+                &asos_for_strat,
                 &cache_for_strat,
                 &gefs_for_loop,
                 &ecmwf_for_loop,
                 &metar_for_loop,
+                &asos_for_loop,
                 &cfg_for_strat,
                 &logger_for_strat,
                 &mut risk,
@@ -317,10 +330,12 @@ async fn run_one_pass(
     nws: &NwsClient,
     gefs: &GefsClient,
     metar: &MetarClient,
+    asos: &IemAsosClient,
     cache: &ForecastCache,
     gefs_cache: &EnsembleCache,
     ecmwf_cache: &EnsembleCache,
     metar_cache: &MetarCache,
+    asos_cache: &AsosCache,
     cfg: &AppConfig,
     logger: &DecisionLogger,
     risk: &mut RiskManager,
@@ -347,10 +362,12 @@ async fn run_one_pass(
         nws,
         gefs,
         metar,
+        asos,
         cache,
         gefs_cache,
         ecmwf_cache,
         metar_cache,
+        asos_cache,
         cfg,
         logger,
         risk,
@@ -368,10 +385,12 @@ async fn run_strategy_pass(
     nws: &NwsClient,
     gefs: &GefsClient,
     metar: &MetarClient,
+    asos: &IemAsosClient,
     cache: &ForecastCache,
     gefs_cache: &EnsembleCache,
     ecmwf_cache: &EnsembleCache,
     metar_cache: &MetarCache,
+    asos_cache: &AsosCache,
     cfg: &AppConfig,
     logger: &DecisionLogger,
     risk: &mut RiskManager,
@@ -524,47 +543,13 @@ async fn run_strategy_pass(
         )
         .await;
 
-        // Intraday lock check: only meaningful when this market settles
-        // today (in city standard time) and lock is enabled. Refresh
-        // METAR on demand; lock returns Some when the realised running
-        // extreme has already crossed the strike. We test the lock *first*
-        // because once it fires the ensemble σ is irrelevant.
-        let mut lock_pricing: Option<weather_pricing::ModelPricing> = None;
-        if cfg.forecast.intraday_lock_enabled && is_settlement_today(city, &tracked.threshold) {
-            ensure_metar_fresh(metar, metar_cache, city, metar_refresh_after).await;
-            let read = metar_cache.read().await;
-            if let Some((obs, _)) = read.get(city.kalshi_code) {
-                let (start, end) = match tracked.threshold.stat {
-                    TempStat::DailyHigh => daily_high_window_utc(city, tracked.threshold.date),
-                    TempStat::DailyLow => daily_low_window_utc(city, tracked.threshold.date),
-                };
-                let snap = match tracked.threshold.stat {
-                    TempStat::DailyHigh => running_high_f(obs, start, end),
-                    TempStat::DailyLow => running_low_f(obs, start, end),
-                };
-                if let Some(s) = snap {
-                    match price_market_with_lock(&tracked.threshold, s.value_f) {
-                        Ok(Some(p)) => {
-                            lock_pricing = Some(p);
-                            summary.intraday_lock_hits += 1;
-                        }
-                        Ok(None) => {}
-                        // City-mapping error is already gated above; treat
-                        // any failure here as "fall through to ensemble".
-                        Err(_) => {}
-                    }
-                }
-            }
-        }
-
-        let lock_confirmed = lock_pricing.is_some();
-        let pricing = if let Some(p) = lock_pricing {
-            p
-        } else {
+        // Forecast prior first. On a settlement day the nowcast truncates
+        // that prior with the running official extreme and replaces the
+        // probability. No observations → the prior stands.
+        let mut pricing =
             match price_market_with_sigma(&tracked.threshold, &forecast, sigma_override) {
                 Ok(p) => p,
                 Err(PricingError::NoMatchingForecastPeriod) => {
-                    // Common case: market is more than 7 days out (NWS horizon).
                     summary.outside_horizon += 1;
                     continue;
                 }
@@ -573,31 +558,40 @@ async fn run_strategy_pass(
                     summary.pricing_failed += 1;
                     continue;
                 }
+            };
+        let mut observation_priced = false;
+        if cfg.forecast.intraday_lock_enabled && is_settlement_today(city, &tracked.threshold) {
+            if let Some(quote) = nowcast_for_market(
+                asos,
+                asos_cache,
+                metar,
+                metar_cache,
+                city,
+                &tracked.threshold,
+                pricing.forecast_temp_f as f64,
+                pricing.sigma_f,
+                metar_refresh_after,
+            )
+            .await
+            {
+                observation_priced = true;
+                pricing = quote.pricing;
+                summary.intraday_lock_hits += 1;
             }
-        };
+        }
         summary.priced += 1;
 
-        // NWS-update lockout: if the forecast we're pricing against was
-        // issued in the last `nws_lockout_after_update_secs`, sit out the
-        // trade — arbitrage bots reprice within seconds of an issue and
-        // we don't want to be on the wrong side of that. The freshness
-        // clock is NWS's `generatedAt`, not our local fetch time.
-        // A confirmed METAR lock bypasses the lockout and the price band:
-        // the observation has already decided the contract, so sitting out
-        // a fresh NWS issue or a $0.93 ask would just give the lock away.
+        // NWS-update lockout: sit out a forecast that was just issued,
+        // unless this price is already the observation nowcast. The
+        // nowcast still has to clear the price band, the edge, and fees.
+        // A probability near 0 or 1 does not skip the band: on the
+        // TWC-validated window that tail was overconfident.
         let decision = match nws_lockout_applies(
-            lock_confirmed,
+            observation_priced,
             &forecast,
             cfg.forecast.nws_lockout_after_update_secs,
         ) {
             Some(reason) => Decision::NoTrade(reason),
-            None if lock_confirmed => decide_locked(
-                &tracked.market,
-                &pricing,
-                &cfg.strategy,
-                &fees,
-                cfg.risk.bankroll_usd,
-            ),
             None => decide(
                 &tracked.market,
                 &pricing,
@@ -724,10 +718,8 @@ struct PassSummary {
     /// stale. Same fallback semantics as `gefs_source_stale` — the
     /// pricing layer pools whichever source is still warm.
     ecmwf_source_stale: usize,
-    /// Markets whose pricing was overridden by an intraday METAR lock.
-    /// These rows stamp `sigma_source = "metar_lock"` and a near-1.0
-    /// model probability — strategy decides whether to actually trade
-    /// based on the market price.
+    /// Markets priced by the same-day nowcast (`sigma_source = "nowcast"`)
+    /// instead of the untouched forecast prior.
     intraday_lock_hits: usize,
 }
 
@@ -883,6 +875,118 @@ fn is_settlement_today(city: &CitySpec, threshold: &weather_types::WeatherThresh
     now >= start && now < end
 }
 
+/// Same-day nowcast for one bracket. `None` when neither the 1-minute
+/// file nor a settlement-grade METAR has a sample inside the climate day
+/// yet — the caller keeps the forecast prior.
+#[allow(clippy::too_many_arguments)]
+async fn nowcast_for_market(
+    asos: &IemAsosClient,
+    asos_cache: &AsosCache,
+    metar: &MetarClient,
+    metar_cache: &MetarCache,
+    city: &CitySpec,
+    threshold: &weather_types::WeatherThreshold,
+    forecast_mu_f: f64,
+    forecast_sigma_f: f64,
+    refresh_after: Duration,
+) -> Option<NowcastQuote> {
+    ensure_metar_fresh(metar, metar_cache, city, refresh_after).await;
+    ensure_asos_fresh(asos, asos_cache, city, threshold.date, refresh_after).await;
+    let (start, end) = match threshold.stat {
+        TempStat::DailyHigh => daily_high_window_utc(city, threshold.date),
+        TempStat::DailyLow => daily_low_window_utc(city, threshold.date),
+    };
+    let as_of = Utc::now().min(end);
+    let metar_samples = {
+        let read = metar_cache.read().await;
+        read.get(city.kalshi_code)
+            .map(|(obs, _)| metar_to_samples(obs))
+            .unwrap_or_default()
+    };
+    let key = asos_cache_key(city, threshold.date);
+    let asos_samples = {
+        let read = asos_cache.read().await;
+        read.get(&key)
+            .map(|(samples, _)| samples.clone())
+            .unwrap_or_default()
+    };
+    let samples = merge_samples(&asos_samples, &metar_samples);
+    let extreme = official_extreme(
+        &samples,
+        start,
+        end,
+        as_of,
+        matches!(threshold.stat, TempStat::DailyHigh),
+    )?;
+    let obs = NowcastObs {
+        exact_f: extreme.exact_f,
+        rounded_f: extreme.rounded_f,
+        latest_f: extreme.latest_f,
+        hour_lst: hour_into_window(as_of, start),
+        dense: extreme.dense,
+        forecast_mu_f,
+        forecast_sigma_f,
+    };
+    price_nowcast(threshold, &obs).ok()
+}
+
+fn metar_to_samples(obs: &[MetarObservation]) -> Vec<TempSample> {
+    obs.iter()
+        .filter(|o| o.quality.is_settlement_grade())
+        .map(|o| TempSample {
+            timestamp: o.timestamp,
+            temp_f: o.temperature_f,
+        })
+        .collect()
+}
+
+fn asos_cache_key(city: &CitySpec, date: chrono::NaiveDate) -> String {
+    format!("{}:{}", city.kalshi_code, date)
+}
+
+/// Refresh the cached 1-minute ASOS file for this city and climate date.
+/// A failed fetch leaves the previous samples in place.
+async fn ensure_asos_fresh(
+    asos: &IemAsosClient,
+    cache: &AsosCache,
+    city: &CitySpec,
+    date: chrono::NaiveDate,
+    refresh_after: Duration,
+) {
+    let key = asos_cache_key(city, date);
+    let needs_refresh = {
+        let read = cache.read().await;
+        match read.get(&key).map(|(_, ts)| *ts) {
+            None => true,
+            Some(ts) => {
+                Utc::now()
+                    .signed_duration_since(ts)
+                    .to_std()
+                    .unwrap_or_default()
+                    > refresh_after
+            }
+        }
+    };
+    if !needs_refresh {
+        return;
+    }
+    let (start, _) = daily_high_window_utc(city, date);
+    let end = Utc::now();
+    if end <= start {
+        return;
+    }
+    match asos.fetch_1min(city.icao, start, end).await {
+        Ok(samples) => {
+            let mut write = cache.write().await;
+            write.insert(key, (samples, Utc::now()));
+        }
+        Err(e) => {
+            warn!(city = city.kalshi_code, station = city.icao, error = %e,
+                "1-minute ASOS fetch failed; nowcast will use METAR only if that is fresh");
+        }
+    }
+}
+
 /// Refresh the cached METAR observations for `city` if the fetch is
 /// missing or older than `refresh_after`. Failures are logged at warn
 /// but don't propagate — the lock path falls through to ensemble
@@ -988,8 +1092,8 @@ async fn resolve_ensemble_sigma(
 /// If the NWS forecast was issued less than `lockout_secs` ago, return
 /// the matching `NoTradeReason::ForecastTooFresh`. `lockout_secs == 0` or
 /// a forecast missing `generated_at` both disable the gate.
-/// Confirmed METAR locks skip the post-update lockout. Everyone else
-/// goes through [`nws_lockout_decision`].
+/// A same-day nowcast skips the post-update lockout: the price is the
+/// observation, not the forecast that just changed.
 fn nws_lockout_applies(
     lock_confirmed: bool,
     forecast: &Forecast,

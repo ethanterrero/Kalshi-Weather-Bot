@@ -45,12 +45,14 @@ gefs_refresh_interval_secs = 1800
 # unavailable for a market.
 ecmwf_sigma_enabled = true
 ecmwf_refresh_interval_secs = 1800
-# Intraday "lock" pricing — when a settlement-day market's running
-# daily-high (or daily-low) already crossed the strike, override the
-# model probability to ~0.99 and stamp sigma_source = "metar_lock".
-# Lock is monotone: once a valid in-window observation crosses the
-# strike, CLI will report YES regardless of what the rest of the day
-# does. Refresh cadence matches the api.weather.gov edge cache.
+# Same-day nowcast. On the settlement climate day, replace the forecast
+# prior with a distribution over the official integer high/low for the
+# rest of the local-standard-time day (1-minute ASOS 5-minute means,
+# METAR T-group tenths when the minute file is stale). Every bracket,
+# including the middle between bins, is priced from that distribution.
+# Every bracket has to beat the ask by min_edge after fees and stay
+# inside the price band. A probability near 0 or 1 does not skip the band.
+# `sigma_source` is "nowcast". Refresh cadence matches the NWS edge cache.
 intraday_lock_enabled = true
 metar_refresh_interval_secs = 300
 

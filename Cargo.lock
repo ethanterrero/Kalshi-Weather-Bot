@@ -2877,9 +2877,11 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "weather-config",
  "weather-forecast",
  "weather-pricing",
  "weather-scanner",
+ "weather-strategy",
  "weather-types",
 ]
 

@@ -19,9 +19,10 @@ use weather_forecast::{
     TempSample,
 };
 use weather_pricing::{
-    hour_into_window, price_market_with_sigma, price_nowcast, NowcastObs, NowcastQuote,
-    PricingError, SIGMA_SOURCE_ECMWF_ENSEMBLE, SIGMA_SOURCE_GEFS_ECMWF_BLEND,
-    SIGMA_SOURCE_GEFS_ENSEMBLE,
+    calibrate_yes, hour_into_window, price_market_with_sigma, price_nowcast, residual_clears,
+    Calibration, NowcastObs, NowcastQuote, PricingError, COVERAGE_SKIP, PUBLISHED,
+    SIGMA_SOURCE_ECMWF_ENSEMBLE, SIGMA_SOURCE_GEFS_ECMWF_BLEND, SIGMA_SOURCE_GEFS_ENSEMBLE,
+    SIGMA_SOURCE_NOWCAST_CALIBRATED,
 };
 use weather_risk::{RejectReason, RiskDecision, RiskManager};
 use weather_scanner::MarketScanner;
@@ -579,26 +580,37 @@ async fn run_strategy_pass(
                 summary.intraday_lock_hits += 1;
             }
         }
+        let residual_block = if observation_priced {
+            apply_published_calibration(&mut pricing, &tracked.market, PUBLISHED)
+        } else {
+            None
+        };
         summary.priced += 1;
 
         // NWS-update lockout: sit out a forecast that was just issued,
         // unless this price is already the observation nowcast. The
         // nowcast still has to clear the price band, the edge, and fees.
         // A probability near 0 or 1 does not skip the band: on the
-        // TWC-validated window that tail was overconfident.
-        let decision = match nws_lockout_applies(
-            observation_priced,
-            &forecast,
-            cfg.forecast.nws_lockout_after_update_secs,
-        ) {
-            Some(reason) => Decision::NoTrade(reason),
-            None => decide(
-                &tracked.market,
-                &pricing,
-                &cfg.strategy,
-                &fees,
-                cfg.risk.bankroll_usd,
-            ),
+        // TWC-validated window that tail was overconfident. The
+        // calibrated residual also has to clear the frozen disagreement
+        // threshold before `decide` sees it.
+        let decision = if let Some(reason) = residual_block {
+            Decision::NoTrade(reason)
+        } else {
+            match nws_lockout_applies(
+                observation_priced,
+                &forecast,
+                cfg.forecast.nws_lockout_after_update_secs,
+            ) {
+                Some(reason) => Decision::NoTrade(reason),
+                None => decide(
+                    &tracked.market,
+                    &pricing,
+                    &cfg.strategy,
+                    &fees,
+                    cfg.risk.bankroll_usd,
+                ),
+            }
         };
         summary.tally_decision(&decision);
         let now = Utc::now();
@@ -679,6 +691,9 @@ struct PassSummary {
     ev_below_gate: usize,
     price_out_of_band: usize,
     forecast_too_fresh: usize,
+    /// Calibrated nowcast was too close to the market mid to clear the
+    /// frozen disagreement threshold.
+    residual_below_threshold: usize,
     /// Markets skipped before pricing — kept separately so `priced` is a
     /// clean denominator for "% of priced markets that traded".
     unknown_city: usize,
@@ -734,6 +749,7 @@ impl PassSummary {
                 NoTradeReason::EvBelowGate { .. } => self.ev_below_gate += 1,
                 NoTradeReason::PriceOutOfBand { .. } => self.price_out_of_band += 1,
                 NoTradeReason::ForecastTooFresh { .. } => self.forecast_too_fresh += 1,
+                NoTradeReason::ResidualBelowThreshold { .. } => self.residual_below_threshold += 1,
             },
         }
     }
@@ -769,6 +785,7 @@ impl PassSummary {
             ev_below_gate = self.ev_below_gate,
             price_out_of_band = self.price_out_of_band,
             forecast_too_fresh = self.forecast_too_fresh,
+            residual_below_threshold = self.residual_below_threshold,
             unknown_city = self.unknown_city,
             outside_horizon = self.outside_horizon,
             forecast_fetch_failed = self.forecast_fetch_failed,
@@ -918,6 +935,11 @@ async fn nowcast_for_market(
         as_of,
         matches!(threshold.stat, TempStat::DailyHigh),
     )?;
+    // A file that missed half the climate day can hide the extreme.
+    // Keep the forecast prior instead of trading the gap.
+    if extreme.coverage < COVERAGE_SKIP {
+        return None;
+    }
     let obs = NowcastObs {
         exact_f: extreme.exact_f,
         rounded_f: extreme.rounded_f,
@@ -926,6 +948,7 @@ async fn nowcast_for_market(
         dense: extreme.dense,
         forecast_mu_f,
         forecast_sigma_f,
+        coverage: extreme.coverage,
     };
     price_nowcast(threshold, &obs).ok()
 }
@@ -1089,6 +1112,44 @@ async fn resolve_ensemble_sigma(
     Some((stat.sigma_f, tag))
 }
 
+/// Platt-scale the nowcast and shrink it toward the market mid using
+/// the constants frozen before 2026-11-16. Returns the no-trade reason
+/// when the residual does not clear the disagreement threshold.
+fn apply_published_calibration(
+    pricing: &mut weather_pricing::ModelPricing,
+    market: &weather_types::KalshiMarket,
+    cal: Calibration,
+) -> Option<NoTradeReason> {
+    use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+    use rust_decimal::Decimal;
+    let raw = pricing.yes_probability.to_f64().unwrap_or(0.5);
+    let mid = market_mid(market);
+    let (blended, residual) = calibrate_yes(raw, mid, cal);
+    if let Some(p) = Decimal::from_f64(blended) {
+        pricing.yes_probability = p;
+    }
+    pricing.sigma_source = SIGMA_SOURCE_NOWCAST_CALIBRATED;
+    if residual_clears(residual, cal) {
+        None
+    } else {
+        Some(NoTradeReason::ResidualBelowThreshold {
+            residual: Decimal::from_f64(residual).unwrap_or(Decimal::ZERO),
+            min: Decimal::from_f64(cal.min_disagreement).unwrap_or(Decimal::ONE),
+        })
+    }
+}
+
+fn market_mid(market: &weather_types::KalshiMarket) -> Option<f64> {
+    use rust_decimal::prelude::ToPrimitive;
+    use rust_decimal::Decimal;
+    let bid = market.yes_bid?;
+    let ask = market.yes_ask?;
+    if bid <= Decimal::ZERO || ask <= Decimal::ZERO || ask < bid {
+        return None;
+    }
+    ((bid + ask) / Decimal::new(2, 0)).to_f64()
+}
+
 /// If the NWS forecast was issued less than `lockout_secs` ago, return
 /// the matching `NoTradeReason::ForecastTooFresh`. `lockout_secs == 0` or
 /// a forecast missing `generated_at` both disable the gate.
@@ -1224,7 +1285,9 @@ fn log_decision(
         }
         Decision::NoTrade(reason) => match reason {
             // Quietest reason — most markets don't have a tradable edge.
-            NoTradeReason::EdgeBelowMin { .. } | NoTradeReason::EvBelowGate { .. } => {
+            NoTradeReason::EdgeBelowMin { .. }
+            | NoTradeReason::EvBelowGate { .. }
+            | NoTradeReason::ResidualBelowThreshold { .. } => {
                 tracing::debug!(
                     ticker,
                     reason = %reason,
@@ -1448,6 +1511,10 @@ mod tests {
             age_secs: 120,
             lockout_secs: 1800,
         }));
+        s.tally_decision(&Decision::NoTrade(NoTradeReason::ResidualBelowThreshold {
+            residual: dec!(0.01),
+            min: dec!(0.08),
+        }));
 
         assert_eq!(s.no_orderbook, 1);
         assert_eq!(s.spread_too_wide, 1);
@@ -1455,6 +1522,7 @@ mod tests {
         assert_eq!(s.ev_below_gate, 1);
         assert_eq!(s.price_out_of_band, 1);
         assert_eq!(s.forecast_too_fresh, 1);
+        assert_eq!(s.residual_below_threshold, 1);
         assert_eq!(s.traded, 0);
     }
 

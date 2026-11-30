@@ -153,7 +153,8 @@ pub fn record_from(
                 NoTradeReason::NoOrderbook
                 | NoTradeReason::SpreadTooWide { .. }
                 | NoTradeReason::PriceOutOfBand { .. }
-                | NoTradeReason::ForecastTooFresh { .. } => {}
+                | NoTradeReason::ForecastTooFresh { .. }
+                | NoTradeReason::ResidualBelowThreshold { .. } => {}
                 NoTradeReason::EdgeBelowMin { raw_edge, .. } => {
                     rec.raw_edge = Some(*raw_edge);
                 }
@@ -174,6 +175,7 @@ fn no_trade_tag(reason: &NoTradeReason) -> &'static str {
         NoTradeReason::EvBelowGate { .. } => "ev_below_gate",
         NoTradeReason::PriceOutOfBand { .. } => "price_out_of_band",
         NoTradeReason::ForecastTooFresh { .. } => "forecast_too_fresh",
+        NoTradeReason::ResidualBelowThreshold { .. } => "residual_below_threshold",
     }
 }
 

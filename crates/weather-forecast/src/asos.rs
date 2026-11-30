@@ -57,6 +57,11 @@ pub struct OfficialExtreme {
     /// minutes) and a real 5-minute mean was used. Sparse METAR paths
     /// are `false`; the nowcast keeps a wider tail on those.
     pub dense: bool,
+    /// Samples in `[window_start, as_of)` divided by minutes elapsed.
+    /// A file can look dense across the span of the samples it has and
+    /// still have missed most of the climate day (Austin, Hobby, Midway,
+    /// Trenton). The nowcast widens or skips on this, not on `dense`.
+    pub coverage: f64,
 }
 
 /// °C → °F. Linear, so a mean in °C converts to the mean in °F.
@@ -171,6 +176,8 @@ pub fn official_extreme(
         Some(mean) if is_dense(&in_window) => (mean, true),
         _ => (raw, false),
     };
+    let minutes = (cutoff - window_start).num_minutes().max(1) as f64;
+    let coverage = (in_window.len() as f64 / minutes).clamp(0.0, 1.0);
     Some(OfficialExtreme {
         exact_f,
         rounded_f: round_half_away_from_zero(exact_f),
@@ -178,6 +185,7 @@ pub fn official_extreme(
         latest_ts: latest.timestamp,
         n_samples: in_window.len(),
         dense,
+        coverage,
     })
 }
 
@@ -370,6 +378,19 @@ mod tests {
         assert!(extreme.dense);
         assert!((extreme.exact_f - 62.0).abs() < 1e-9, "{}", extreme.exact_f);
         assert_eq!(extreme.rounded_f, 62);
+        // 40 samples across the 60 minutes up to as_of. Coverage is the
+        // elapsed climate day, not the span of the samples that arrived.
+        assert!((extreme.coverage - 40.0 / 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn coverage_counts_missing_minutes_not_the_span_of_what_arrived() {
+        // Ten minutes of data, then a long hole. A span-based density
+        // check only sees the ten minutes. Coverage sees the hole.
+        let samples = minute_series(dt(12, 0), &[60.0; 10]);
+        let extreme = official_extreme(&samples, dt(12, 0), dt(23, 0), dt(22, 0), true).unwrap();
+        assert!(extreme.coverage < 0.05, "{}", extreme.coverage);
+        assert!(!extreme.dense);
     }
 
     #[test]

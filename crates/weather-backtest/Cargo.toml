@@ -15,6 +15,10 @@ path = "src/bin/replay.rs"
 name = "reconcile"
 path = "src/bin/reconcile.rs"
 
+[[bin]]
+name = "twc-validate"
+path = "src/bin/twc_validate.rs"
+
 [dependencies]
 weather-forecast = { path = "../weather-forecast" }
 weather-pricing = { path = "../weather-pricing" }

@@ -23,7 +23,7 @@ use weather_pricing::{
 };
 use weather_risk::{RejectReason, RiskDecision, RiskManager};
 use weather_scanner::MarketScanner;
-use weather_strategy::{decide, Decision, FeeModel, NoTradeReason};
+use weather_strategy::{decide, decide_locked, Decision, FeeModel, NoTradeReason};
 use weather_types::{
     daily_high_window_utc, daily_low_window_utc, lookup_city, CitySpec, Forecast, TempStat,
 };
@@ -557,6 +557,7 @@ async fn run_strategy_pass(
             }
         }
 
+        let lock_confirmed = lock_pricing.is_some();
         let pricing = if let Some(p) = lock_pricing {
             p
         } else {
@@ -581,17 +582,30 @@ async fn run_strategy_pass(
         // trade — arbitrage bots reprice within seconds of an issue and
         // we don't want to be on the wrong side of that. The freshness
         // clock is NWS's `generatedAt`, not our local fetch time.
-        let decision =
-            match nws_lockout_decision(&forecast, cfg.forecast.nws_lockout_after_update_secs) {
-                Some(reason) => Decision::NoTrade(reason),
-                None => decide(
-                    &tracked.market,
-                    &pricing,
-                    &cfg.strategy,
-                    &fees,
-                    cfg.risk.bankroll_usd,
-                ),
-            };
+        // A confirmed METAR lock bypasses the lockout and the price band:
+        // the observation has already decided the contract, so sitting out
+        // a fresh NWS issue or a $0.93 ask would just give the lock away.
+        let decision = match nws_lockout_applies(
+            lock_confirmed,
+            &forecast,
+            cfg.forecast.nws_lockout_after_update_secs,
+        ) {
+            Some(reason) => Decision::NoTrade(reason),
+            None if lock_confirmed => decide_locked(
+                &tracked.market,
+                &pricing,
+                &cfg.strategy,
+                &fees,
+                cfg.risk.bankroll_usd,
+            ),
+            None => decide(
+                &tracked.market,
+                &pricing,
+                &cfg.strategy,
+                &fees,
+                cfg.risk.bankroll_usd,
+            ),
+        };
         summary.tally_decision(&decision);
         let now = Utc::now();
         let mut risk_outcome: Option<&'static str> = None;
@@ -974,6 +988,19 @@ async fn resolve_ensemble_sigma(
 /// If the NWS forecast was issued less than `lockout_secs` ago, return
 /// the matching `NoTradeReason::ForecastTooFresh`. `lockout_secs == 0` or
 /// a forecast missing `generated_at` both disable the gate.
+/// Confirmed METAR locks skip the post-update lockout. Everyone else
+/// goes through [`nws_lockout_decision`].
+fn nws_lockout_applies(
+    lock_confirmed: bool,
+    forecast: &Forecast,
+    lockout_secs: u64,
+) -> Option<NoTradeReason> {
+    if lock_confirmed {
+        return None;
+    }
+    nws_lockout_decision(forecast, lockout_secs)
+}
+
 fn nws_lockout_decision(forecast: &Forecast, lockout_secs: u64) -> Option<NoTradeReason> {
     if lockout_secs == 0 {
         return None;
@@ -1235,6 +1262,14 @@ mod tests {
     fn missing_generated_at_disables_the_gate() {
         let f = forecast_with(None);
         assert!(nws_lockout_decision(&f, 1800).is_none());
+    }
+
+    #[test]
+    fn confirmed_lock_bypasses_a_fresh_nws_issue() {
+        let issued = Utc::now() - chrono::Duration::minutes(5);
+        let f = forecast_with(Some(issued));
+        assert!(nws_lockout_applies(true, &f, 1800).is_none());
+        assert!(nws_lockout_applies(false, &f, 1800).is_some());
     }
 
     #[test]

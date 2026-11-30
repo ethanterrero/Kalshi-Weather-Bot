@@ -144,6 +144,34 @@ pub fn decide(
     fees: &FeeModel,
     bankroll_usd: Decimal,
 ) -> Decision {
+    decide_inner(market, pricing, cfg, fees, bankroll_usd, false)
+}
+
+/// Same gate as [`decide`], but a confirmed METAR lock skips the
+/// `[min_price, max_price]` band. A locked YES is often offered above
+/// `$0.92`, and a locked NO is often offered above `$0.92` on the NO ask
+/// (`1 - yes_bid`). The band exists to keep the model out of unresolved
+/// tail contracts; once the observation has already decided the contract
+/// that reason no longer applies. Edge, spread, fees, and the EV buffer
+/// still have to clear.
+pub fn decide_locked(
+    market: &KalshiMarket,
+    pricing: &ModelPricing,
+    cfg: &StrategyConfig,
+    fees: &FeeModel,
+    bankroll_usd: Decimal,
+) -> Decision {
+    decide_inner(market, pricing, cfg, fees, bankroll_usd, true)
+}
+
+fn decide_inner(
+    market: &KalshiMarket,
+    pricing: &ModelPricing,
+    cfg: &StrategyConfig,
+    fees: &FeeModel,
+    bankroll_usd: Decimal,
+    bypass_price_band: bool,
+) -> Decision {
     let quote = OrderbookQuote::from_market(market);
     let yes_ask = match quote.yes_ask() {
         Some(p) => p,
@@ -187,8 +215,9 @@ pub fn decide(
 
     // Price band check: tail-bracket contracts (cheap or near-1.00) carry
     // asymmetric blow-up risk. Apply after edge so the JSONL can show
-    // there *was* an edge but we declined for risk reasons.
-    if price < cfg.min_price || price > cfg.max_price {
+    // there *was* an edge but we declined for risk reasons. Confirmed
+    // METAR locks bypass the band — see [`decide_locked`].
+    if !bypass_price_band && (price < cfg.min_price || price > cfg.max_price) {
         return Decision::NoTrade(NoTradeReason::PriceOutOfBand {
             price,
             min: cfg.min_price,
@@ -514,6 +543,58 @@ mod tests {
             kelly_contracts(Decimal::ZERO, dec!(0.50), dec!(0.25), dec!(100)),
             0
         );
+    }
+
+    #[test]
+    fn confirmed_lock_buys_yes_above_the_price_cap() {
+        // Model is a YES lock (0.99). The ask is 0.95, which the $0.92 cap
+        // would reject, and the edge is 4¢... wait, 0.99 - 0.95 = 0.04,
+        // under the 5¢ min_edge. Use 0.93 so the edge clears and only the
+        // cap stands in the way.
+        let m = market(Some(dec!(0.90)), Some(dec!(0.93)));
+        let p = pricing(dec!(0.99));
+        let blocked = decide(&m, &p, &cfg(), &FeeModel::default(), test_bankroll());
+        assert!(
+            matches!(
+                blocked,
+                Decision::NoTrade(NoTradeReason::PriceOutOfBand { .. })
+            ),
+            "got {:?}",
+            blocked
+        );
+        let allowed = decide_locked(&m, &p, &cfg(), &FeeModel::default(), test_bankroll());
+        match allowed {
+            Decision::Trade(sig, _) => {
+                assert_eq!(sig.side, Side::Yes);
+                assert_eq!(sig.limit_price, dec!(0.93));
+            }
+            other => panic!("expected locked YES trade, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn confirmed_lock_buys_no_above_the_price_cap() {
+        // NO lock: P(YES)=0.01 so P(NO)=0.99. yes_bid=0.07 → NO ask=0.93,
+        // which is outside the cap. Edge = 0.06.
+        let m = market(Some(dec!(0.07)), Some(dec!(0.10)));
+        let p = pricing(dec!(0.01));
+        let blocked = decide(&m, &p, &cfg(), &FeeModel::default(), test_bankroll());
+        assert!(
+            matches!(
+                blocked,
+                Decision::NoTrade(NoTradeReason::PriceOutOfBand { .. })
+            ),
+            "got {:?}",
+            blocked
+        );
+        let allowed = decide_locked(&m, &p, &cfg(), &FeeModel::default(), test_bankroll());
+        match allowed {
+            Decision::Trade(sig, _) => {
+                assert_eq!(sig.side, Side::No);
+                assert_eq!(sig.limit_price, dec!(0.93));
+            }
+            other => panic!("expected locked NO trade, got {:?}", other),
+        }
     }
 
     #[test]

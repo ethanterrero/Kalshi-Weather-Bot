@@ -116,6 +116,13 @@ pub fn model_p_yes(
     let p = match direction {
         ThresholdDirection::AtOrAbove => 1.0 - normal_cdf((t - 0.5 - mu) / sigma_f),
         ThresholdDirection::AtOrBelow => normal_cdf((t + 0.5 - mu) / sigma_f),
+        // The synthetic builder only emits tail strikes. A between-bin
+        // without a high bound degenerates to the single integer `strike`.
+        ThresholdDirection::Between => {
+            let upper = normal_cdf((t + 0.5 - mu) / sigma_f);
+            let lower = normal_cdf((t - 0.5 - mu) / sigma_f);
+            upper - lower
+        }
     };
     p.clamp(0.0, 1.0)
 }
@@ -152,6 +159,7 @@ fn synth_decision(
         stat,
         direction,
         strike_temperature_f: strike,
+        range_high_f: None,
         resolution_date: date,
         horizon_days: 0,
         forecast_temp_f: forecast_temp,
@@ -179,6 +187,7 @@ fn synth_decision(
         row,
         realised_temp_f: realised_temp,
         realised_yes,
+        trust: crate::BacktestTrust::Unverified,
     }
 }
 

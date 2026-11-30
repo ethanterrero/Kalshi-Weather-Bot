@@ -127,19 +127,20 @@ standard-time interpretation — every "edge" the bot sees is noise.
   KLAX, KMIA, KAUS) via Iowa State's parsed JSON view. Lives in
   `weather-forecast::cli`; PR #7. Note Chicago = KMDW (Midway), not KORD —
   fixed before the original sweep landed.
-- [ ] **Resolved-market ingestion + settlement reconciliation.** Pull the last
-  ~30 days of resolved KXHIGH/KXLOW markets from Kalshi
-  (`/markets?status=settled` or `/events`), persist the resolved settlement
-  value on the market/row shape, and compare each settlement to our parsed IEM
-  CLI high/low. Any drift > 0 is a bug in our station table or parser.
+- [x] **Resolved-market ingestion + settlement reconciliation.** `reconcile`
+  pulls settled KXHIGH/KXLOW markets and compares Kalshi's `result` to the
+  IEM CLI extreme. As of the Weather Company cutover the CLI number is a
+  cross-check, not the settlement source: `twc-validate` measures TWC vs
+  CLI, and rows that disagree are untrusted (`replay --twc-dir`).
 - [ ] **Preliminary-vs-final CLI gating.** Kalshi's help-center notes that
   the bot may need to wait for the *final* CLI in cases of revision. Decide
   whether we trust preliminary CLI for our own settlement-day reasoning, and
   document the policy.
-- [?] **Add more cities.** v1 hard-codes 5. Whichever city we add next needs
-  its CLI station verified the same way — the table at
-  `crates/weather-types/src/cities.rs` is intentionally tiny so adding a
-  wrong row is loud.
+- [x] **Add more cities.** The scanner discovers open daily high/low series
+  from Kalshi and maps them through `cities.rs`. The original five still
+  resolve. Live lows are `KXLOWT*` (NYC's low series is `KXLOWTNYC`). The
+  table now covers every US city with an open daily high and low ladder
+  as of 2026-11-30, each with ICAO, CLI product id, and standard-time offset.
 
 ---
 
@@ -163,11 +164,12 @@ ensemble dispersion is where most of the model's edge will come from.
   are warm, falling back to single-source tags when only one is.
 - [x] **METAR / ASOS observations** for *intra-day* nowcast updates. PRs
   #30 (NWS METAR client, QC-flag-aware running-extreme aggregator, °C → °F
-  at the boundary) and #31 (intraday lock strategy: when a settlement-day
+  at the boundary) and #31   (intraday lock strategy: when a settlement-day
   market's running daily-high or daily-low has crossed the strike, override
-  pricing to a near-1.0 `metar_lock` value). The NO-side lock (the
-  opposite-direction case) is still open as a follow-up; it needs
-  rest-of-day forecast logic to be meaningful.
+  pricing to a near-1.0 `metar_lock` value). NO-side locks fire when the
+  running extreme has already made YES impossible, including between-bins
+  whose cap (high) or floor (low) has been cleared. Confirmed locks bypass
+  the price band and the NWS-update lockout.
 - [ ] **Forecast cache abstraction.** Today `weather-bot::ForecastCache`
   and `EnsembleCache` are two parallel `HashMap<city_code, ...>` stores.
 

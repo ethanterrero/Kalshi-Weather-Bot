@@ -19,6 +19,7 @@ pub mod cli;
 pub mod gefs;
 pub mod historical_forecast;
 pub mod metar;
+pub mod twc;
 
 pub use cli::{parse_cli_json, CliError, CliReport, IemCliClient};
 pub use gefs::{
@@ -31,6 +32,10 @@ pub use historical_forecast::{
 pub use metar::{
     parse_observations_json, running_high_f, running_low_f, MetarClient, MetarError,
     MetarObservation, MetarSnapshot, QualityFlag,
+};
+pub use twc::{
+    compare_temps, load_climate_day, load_climate_dir, parse_twc_climate_json, save_climate_day,
+    TempAgreement, TwcClimateClient, TwcClimateDay, TwcError, TwcObservation,
 };
 
 use chrono::{DateTime, Utc};

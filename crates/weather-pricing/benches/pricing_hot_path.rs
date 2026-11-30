@@ -56,6 +56,7 @@ fn high_threshold(strike: i32) -> WeatherThreshold {
         stat: TempStat::DailyHigh,
         direction: ThresholdDirection::AtOrAbove,
         temperature_f: strike,
+        range_high_f: None,
         date: NaiveDate::from_ymd_opt(2026, 7, 4).unwrap(),
     }
 }

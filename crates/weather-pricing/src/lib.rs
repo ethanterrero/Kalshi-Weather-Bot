@@ -108,6 +108,11 @@ pub const SIGMA_SOURCE_METAR_LOCK: &str = "metar_lock";
 /// it already trusts.
 pub const METAR_LOCK_YES_PROBABILITY: f64 = 0.99;
 
+/// Probability we stamp on a locked NO. Symmetric to
+/// [`METAR_LOCK_YES_PROBABILITY`]: the YES side is already impossible, so
+/// the model sits just above 0 rather than exactly on it.
+pub const METAR_LOCK_NO_PROBABILITY: f64 = 0.01;
+
 /// Compute a model probability for a single Kalshi weather market.
 ///
 /// Sanity-anchor: when the NWS forecast for the market's day equals the
@@ -141,6 +146,7 @@ pub const METAR_LOCK_YES_PROBABILITY: f64 = 0.99;
 ///     stat: TempStat::DailyHigh,
 ///     direction: ThresholdDirection::AtOrAbove,
 ///     temperature_f: 75,
+///     range_high_f: None,
 ///     date: NaiveDate::from_ymd_opt(2026, 7, 4).unwrap(),
 /// };
 /// let p = price_market(&threshold, &forecast).unwrap();
@@ -210,57 +216,95 @@ pub fn price_market_with_sigma(
     })
 }
 
+/// Which side a confirmed intraday observation has already decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockSide {
+    /// Running extreme makes YES certain. Probability is
+    /// [`METAR_LOCK_YES_PROBABILITY`].
+    Yes,
+    /// Running extreme makes YES impossible. Probability is
+    /// [`METAR_LOCK_NO_PROBABILITY`].
+    No,
+}
+
 /// Override pricing when the threshold has been *locked* by an in-window
 /// METAR observation. Returns `Some(ModelPricing)` only when the realised
-/// extreme already crossed the strike — the call site falls through to
-/// the ensemble-based pricing otherwise.
+/// extreme has already determined the contract — the call site falls
+/// through to the ensemble-based pricing otherwise.
 ///
-/// Lock conditions (with continuity correction; Kalshi rounds to whole °F):
-///   - `DailyHigh` + `AtOrAbove(T)` → running high ≥ T - 0.5 → YES locked.
-///     CLI reports the day's max, which is monotone increasing; once a
-///     valid observation has crossed T (rounded), the daily max is at
-///     least T regardless of what happens later in the window.
-///   - `DailyLow` + `AtOrBelow(T)` → running low ≤ T + 0.5 → YES locked.
-///     Same monotonicity argument on the daily min.
+/// The daily high is monotone increasing and the daily low is monotone
+/// decreasing, so a single in-window observation can close a side:
 ///
-/// We deliberately do **not** lock the opposite directions here
-/// (`DailyHigh + AtOrBelow`, `DailyLow + AtOrAbove`). Those are "NO
-/// locks": the YES side is becoming less likely, but you'd need the rest
-/// of the day's forecast to know how much. That's a follow-up — this PR
-/// ships only the high-confidence YES side.
+/// YES locks
+///   - `DailyHigh` + `AtOrAbove(T)` when running high ≥ T − 0.5.
+///   - `DailyLow` + `AtOrBelow(T)` when running low ≤ T + 0.5.
 ///
-/// `sigma_f` is set to `0.0` and `sigma_source` to
-/// [`SIGMA_SOURCE_METAR_LOCK`] so backtest splits separate locked rows
-/// from forecast-driven rows. The probability stamped is
-/// [`METAR_LOCK_YES_PROBABILITY`] (slightly under 1.0) — see that
-/// constant for the rationale.
+/// NO locks (YES is already impossible)
+///   - `DailyHigh` + `AtOrBelow(T)` when running high ≥ T + 0.5.
+///   - `DailyLow` + `AtOrAbove(T)` when running low ≤ T − 0.5.
+///   - `DailyHigh` + `Between[L, H]` when running high ≥ H + 0.5
+///     (the max has already left the bin upward).
+///   - `DailyLow` + `Between[L, H]` when running low ≤ L − 0.5
+///     (the min has already left the bin downward).
+///
+/// A between-bin does not YES-lock off a partial day: a high that is
+/// currently inside the bin can still climb out of it, and a low that is
+/// currently inside the bin can still fall out of it.
+///
+/// `sigma_f` is `0.0` and `sigma_source` is [`SIGMA_SOURCE_METAR_LOCK`].
 pub fn price_market_with_lock(
     threshold: &WeatherThreshold,
     running_extreme_f: f64,
 ) -> Result<Option<ModelPricing>, PricingError> {
     let city = lookup_city(&threshold.city)
         .ok_or_else(|| PricingError::UnknownCity(threshold.city.clone()))?;
-    let t = threshold.temperature_f as f64;
-    let locked = match (threshold.stat, threshold.direction) {
-        // "high ≥ T" locks once a valid running high crosses T - 0.5
-        // (Kalshi rounding turns observed 70.0 into reported 70 ≥ 70 ✓).
-        (TempStat::DailyHigh, ThresholdDirection::AtOrAbove) => running_extreme_f >= t - 0.5,
-        // "low ≤ T" locks once a valid running low dips to T + 0.5 or below.
-        (TempStat::DailyLow, ThresholdDirection::AtOrBelow) => running_extreme_f <= t + 0.5,
-        // NO-side locks deferred.
-        _ => false,
-    };
-    if !locked {
+    let Some(side) = lock_side(threshold, running_extreme_f) else {
         return Ok(None);
-    }
+    };
+    let p = match side {
+        LockSide::Yes => METAR_LOCK_YES_PROBABILITY,
+        LockSide::No => METAR_LOCK_NO_PROBABILITY,
+    };
     Ok(Some(ModelPricing {
-        yes_probability: Decimal::from_f64(METAR_LOCK_YES_PROBABILITY).unwrap_or(Decimal::ZERO),
+        yes_probability: Decimal::from_f64(p).unwrap_or(Decimal::ZERO),
         forecast_temp_f: running_extreme_f.round() as i32,
         sigma_f: 0.0,
         horizon_days: 0,
         settlement_station: city.icao,
         sigma_source: SIGMA_SOURCE_METAR_LOCK,
     }))
+}
+
+fn lock_side(threshold: &WeatherThreshold, running_extreme_f: f64) -> Option<LockSide> {
+    let low = threshold.temperature_f as f64;
+    let high = threshold.range_high_f.unwrap_or(threshold.temperature_f) as f64;
+    match (threshold.stat, threshold.direction) {
+        // "high ≥ T" once a valid running high crosses T - 0.5.
+        (TempStat::DailyHigh, ThresholdDirection::AtOrAbove) if running_extreme_f >= low - 0.5 => {
+            Some(LockSide::Yes)
+        }
+        // "low ≤ T" once a valid running low dips to T + 0.5 or below.
+        (TempStat::DailyLow, ThresholdDirection::AtOrBelow) if running_extreme_f <= low + 0.5 => {
+            Some(LockSide::Yes)
+        }
+        // "high ≤ T" is impossible once the running high has cleared T.
+        (TempStat::DailyHigh, ThresholdDirection::AtOrBelow) if running_extreme_f >= low + 0.5 => {
+            Some(LockSide::No)
+        }
+        // "low ≥ T" is impossible once the running low has broken below T.
+        (TempStat::DailyLow, ThresholdDirection::AtOrAbove) if running_extreme_f <= low - 0.5 => {
+            Some(LockSide::No)
+        }
+        // High between-bin: max already above the inclusive cap.
+        (TempStat::DailyHigh, ThresholdDirection::Between) if running_extreme_f >= high + 0.5 => {
+            Some(LockSide::No)
+        }
+        // Low between-bin: min already below the inclusive floor.
+        (TempStat::DailyLow, ThresholdDirection::Between) if running_extreme_f <= low - 0.5 => {
+            Some(LockSide::No)
+        }
+        _ => None,
+    }
 }
 
 /// Does forecast period `p` overlap the half-open settlement window?
@@ -302,16 +346,23 @@ pub fn sigma_for_horizon(horizon_days: i64) -> f64 {
 
 /// Probability YES resolves true under a Normal(μ, σ²) forecast-error model.
 fn yes_probability(forecast_mu: i32, threshold: &WeatherThreshold, sigma: f64) -> f64 {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return 0.0;
+    }
     let mu = forecast_mu as f64;
-    let t = threshold.temperature_f as f64;
+    let low = threshold.temperature_f as f64;
     // Continuity correction: Kalshi temperatures are integer °F. "≥ 70" is
-    // "rounded high ≥ 70", i.e. observed > 69.5. Small effect, but matters
-    // near the threshold.
-    let p_at_or_above = 1.0 - normal_cdf((t - 0.5 - mu) / sigma);
-    let p_at_or_below = normal_cdf((t + 0.5 - mu) / sigma);
+    // "rounded high ≥ 70", i.e. observed > 69.5. A between-bin "64° to 65°"
+    // is the same idea on both edges: P(63.5 < X ≤ 65.5).
     let p = match threshold.direction {
-        ThresholdDirection::AtOrAbove => p_at_or_above,
-        ThresholdDirection::AtOrBelow => p_at_or_below,
+        ThresholdDirection::AtOrAbove => 1.0 - normal_cdf((low - 0.5 - mu) / sigma),
+        ThresholdDirection::AtOrBelow => normal_cdf((low + 0.5 - mu) / sigma),
+        ThresholdDirection::Between => {
+            let high = threshold.range_high_f.unwrap_or(threshold.temperature_f) as f64;
+            let p_at_or_below_high = normal_cdf((high + 0.5 - mu) / sigma);
+            let p_below_low = normal_cdf((low - 0.5 - mu) / sigma);
+            p_at_or_below_high - p_below_low
+        }
     };
     p.clamp(0.0, 1.0)
 }
@@ -395,6 +446,7 @@ mod tests {
             stat: TempStat::DailyHigh,
             direction: dir,
             temperature_f: t,
+            range_high_f: None,
             date: NaiveDate::from_ymd_opt(2026, 7, 4).unwrap(),
         }
     }
@@ -512,6 +564,18 @@ mod tests {
             stat: TempStat::DailyLow,
             direction: dir,
             temperature_f: t,
+            range_high_f: None,
+            date: NaiveDate::from_ymd_opt(2026, 7, 4).unwrap(),
+        }
+    }
+
+    fn between_high(low: i32, high: i32) -> WeatherThreshold {
+        WeatherThreshold {
+            city: "NY".into(),
+            stat: TempStat::DailyHigh,
+            direction: ThresholdDirection::Between,
+            temperature_f: low,
+            range_high_f: Some(high),
             date: NaiveDate::from_ymd_opt(2026, 7, 4).unwrap(),
         }
     }
@@ -544,15 +608,48 @@ mod tests {
     }
 
     #[test]
-    fn lock_does_not_fire_for_opposite_directions_in_v1() {
-        // DailyHigh + AtOrBelow → "high ≤ T". A running high crossing T+
-        // is a NO-side lock that we explicitly defer; YES-only in v1.
+    fn lock_no_side_when_running_high_already_exceeds_at_or_below_strike() {
+        // "high ≤ 75" is impossible once the running high is 75.5 or above.
         let m = high_threshold(75, ThresholdDirection::AtOrBelow);
-        assert!(price_market_with_lock(&m, 90.0).unwrap().is_none());
-        // Symmetrically, DailyLow + AtOrAbove → "low ≥ T". A running low
-        // dipping below T- locks NO; deferred.
+        assert!(price_market_with_lock(&m, 75.0).unwrap().is_none());
+        let p = price_market_with_lock(&m, 75.5).unwrap().expect("NO lock");
+        let pf: f64 = p.yes_probability.try_into().unwrap();
+        assert!((pf - METAR_LOCK_NO_PROBABILITY).abs() < 1e-9);
+        assert_eq!(p.sigma_source, "metar_lock");
+    }
+
+    #[test]
+    fn lock_no_side_when_running_low_already_breaks_at_or_above_strike() {
+        // "low ≥ 60" is impossible once the running low is 59.5 or below.
         let m = low_threshold(60, ThresholdDirection::AtOrAbove);
-        assert!(price_market_with_lock(&m, 50.0).unwrap().is_none());
+        assert!(price_market_with_lock(&m, 60.0).unwrap().is_none());
+        let p = price_market_with_lock(&m, 59.5).unwrap().expect("NO lock");
+        let pf: f64 = p.yes_probability.try_into().unwrap();
+        assert!((pf - METAR_LOCK_NO_PROBABILITY).abs() < 1e-9);
+    }
+
+    #[test]
+    fn between_bin_prices_mass_inside_the_inclusive_range() {
+        let f = nyc_july4_forecast(65);
+        let inside = price_market(&between_high(64, 65), &f).unwrap();
+        let above = price_market(&between_high(70, 71), &f).unwrap();
+        let p_in: f64 = inside.yes_probability.try_into().unwrap();
+        let p_out: f64 = above.yes_probability.try_into().unwrap();
+        // Forecast sits on the 64–65 bin, so that contract is the mode
+        // and a bin four degrees higher is a tail.
+        assert!(p_in > 0.2, "in-bin P={p_in}");
+        assert!(p_in > p_out, "in-bin {p_in} should beat out-of-bin {p_out}");
+        assert!(p_in < 0.8, "a 2°F bin is not a certainty, got {p_in}");
+    }
+
+    #[test]
+    fn between_high_locks_no_only_after_the_cap_is_cleared() {
+        let m = between_high(64, 65);
+        // Still inside the bin — the high can still climb out, so no lock.
+        assert!(price_market_with_lock(&m, 65.0).unwrap().is_none());
+        let p = price_market_with_lock(&m, 65.5).unwrap().expect("NO lock");
+        let pf: f64 = p.yes_probability.try_into().unwrap();
+        assert!((pf - METAR_LOCK_NO_PROBABILITY).abs() < 1e-9);
     }
 
     #[test]

@@ -60,6 +60,9 @@ pub struct DecisionRow {
     pub stat: TempStat,
     pub direction: ThresholdDirection,
     pub strike_temperature_f: i32,
+    /// Inclusive high bound of a between-bin. Older JSONL omits it.
+    #[serde(default)]
+    pub range_high_f: Option<i32>,
     pub resolution_date: NaiveDate,
     pub horizon_days: i64,
     pub forecast_temp_f: i32,
@@ -125,6 +128,98 @@ pub struct JoinedDecision {
     /// Whether YES resolved true given the threshold direction and the
     /// realised CLI extreme.
     pub realised_yes: bool,
+    /// Whether this CLI join is safe to treat as the settlement outcome.
+    /// [`BacktestTrust::Unverified`] until a TWC observation is applied.
+    /// [`BacktestTrust::Untrusted`] when TWC and CLI disagree, or when the
+    /// stated source is The Weather Company and no final TWC value exists.
+    pub trust: BacktestTrust,
+}
+
+/// How much a CLI-joined backtest row can be trusted as a settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacktestTrust {
+    /// TWC and CLI agree, or the stated source is NWS and CLI is present.
+    Trusted,
+    /// CLI is not the settlement number. `reason` is a stable tag:
+    /// `sources_disagree`, `twc_unavailable`, `twc_not_final`,
+    /// `cli_missing`, `settlement_source_unstated`.
+    Untrusted(&'static str),
+    /// No TWC snapshot was joined. The CLI number is still attached so
+    /// replay can show it, but it is not a settlement check.
+    Unverified,
+}
+
+impl BacktestTrust {
+    pub fn is_untrusted(self) -> bool {
+        matches!(self, Self::Untrusted(_))
+    }
+}
+
+/// Decide whether a CLI join is settlement truth.
+///
+/// * Matching final temperatures are trusted regardless of publisher.
+/// * A disagreement is untrusted — the CLI backtest must not be scored
+///   as if it were the Kalshi outcome.
+/// * The Weather Company with no final TWC value is untrusted: CLI is a
+///   proxy, not the source.
+/// * An NWS-stated market with a CLI value and no TWC row is trusted,
+///   because CLI is the source the contract named.
+pub fn backtest_trust(
+    source_is_nws: bool,
+    source_is_weather_company: bool,
+    agreement: weather_forecast::TempAgreement,
+) -> BacktestTrust {
+    use weather_forecast::TempAgreement;
+    match agreement {
+        TempAgreement::Match => BacktestTrust::Trusted,
+        TempAgreement::Differ { .. } => BacktestTrust::Untrusted("sources_disagree"),
+        TempAgreement::Preliminary => BacktestTrust::Untrusted("twc_not_final"),
+        TempAgreement::MissingCli => BacktestTrust::Untrusted("cli_missing"),
+        TempAgreement::MissingTwc if source_is_nws => BacktestTrust::Trusted,
+        TempAgreement::MissingTwc if source_is_weather_company => {
+            BacktestTrust::Untrusted("twc_unavailable")
+        }
+        TempAgreement::MissingTwc => BacktestTrust::Untrusted("settlement_source_unstated"),
+    }
+}
+
+/// Apply a TWC observation to a CLI join. `obs` is the station-day row,
+/// already filtered to this market's station and date. Live daily
+/// temperature markets settle on The Weather Company, so a missing final
+/// TWC value marks the row untrusted rather than silently scoring CLI.
+/// Stamp [`BacktestTrust`] on every join from a set of TWC climate days.
+/// A station-day with no row is treated as missing TWC, which is untrusted
+/// for Weather Company settlement.
+pub fn annotate_joined_with_twc(
+    joined: &mut [JoinedDecision],
+    days: &[weather_forecast::TwcClimateDay],
+) {
+    for row in joined.iter_mut() {
+        let obs = days
+            .iter()
+            .find(|d| d.date == row.row.resolution_date)
+            .and_then(|d| {
+                d.observations
+                    .iter()
+                    .find(|o| o.icao.eq_ignore_ascii_case(&row.row.settlement_station))
+            });
+        annotate_twc_trust(row, obs);
+    }
+}
+
+pub fn annotate_twc_trust(
+    joined: &mut JoinedDecision,
+    obs: Option<&weather_forecast::TwcObservation>,
+) {
+    let stat_is_high = matches!(joined.row.stat, TempStat::DailyHigh);
+    let (twc_f, preliminary) = match obs {
+        Some(o) if o.is_final() => (o.temp_f(stat_is_high), false),
+        Some(o) => (o.temp_f(stat_is_high), true),
+        None => (None, false),
+    };
+    let agreement =
+        weather_forecast::compare_temps(Some(joined.realised_temp_f), twc_f, preliminary);
+    joined.trust = backtest_trust(false, true, agreement);
 }
 
 /// Look up the CLI extreme on the row's resolution date and compute
@@ -138,19 +233,41 @@ pub fn join_outcome(row: &DecisionRow, cli: &[CliReport]) -> Option<JoinedDecisi
         TempStat::DailyHigh => report.high_f?,
         TempStat::DailyLow => report.low_f?,
     };
-    let realised_yes = realised_yes_for(row.direction, row.strike_temperature_f, temp_f);
+    let realised_yes = realised_yes_in_range(
+        row.direction,
+        row.strike_temperature_f,
+        row.range_high_f,
+        temp_f,
+    );
     Some(JoinedDecision {
         row: row.clone(),
         realised_temp_f: temp_f,
         realised_yes,
+        trust: BacktestTrust::Unverified,
     })
 }
 
-/// Whether YES resolves true: `direction(strike, realised)`.
+/// Whether YES resolves true for a tail strike. Between-bins need
+/// [`realised_yes_in_range`].
 pub fn realised_yes_for(direction: ThresholdDirection, strike_f: i32, realised_f: i32) -> bool {
+    realised_yes_in_range(direction, strike_f, None, realised_f)
+}
+
+/// Whether YES resolves true. `high_f` is the inclusive top of a between-bin;
+/// tail strikes ignore it.
+pub fn realised_yes_in_range(
+    direction: ThresholdDirection,
+    strike_f: i32,
+    high_f: Option<i32>,
+    realised_f: i32,
+) -> bool {
     match direction {
         ThresholdDirection::AtOrAbove => realised_f >= strike_f,
         ThresholdDirection::AtOrBelow => realised_f <= strike_f,
+        ThresholdDirection::Between => {
+            let high = high_f.unwrap_or(strike_f);
+            realised_f >= strike_f && realised_f <= high
+        }
     }
 }
 
@@ -501,6 +618,7 @@ mod tests {
             stat,
             direction: dir,
             strike_temperature_f: strike,
+            range_high_f: None,
             resolution_date: date,
             horizon_days: 1,
             forecast_temp_f: forecast_temp,
@@ -545,6 +663,97 @@ mod tests {
         assert!(realised_yes_for(ThresholdDirection::AtOrBelow, 30, 30));
         assert!(realised_yes_for(ThresholdDirection::AtOrBelow, 30, 25));
         assert!(!realised_yes_for(ThresholdDirection::AtOrBelow, 30, 31));
+    }
+
+    #[test]
+    fn realised_yes_between_is_inclusive_on_both_edges() {
+        assert!(realised_yes_in_range(
+            ThresholdDirection::Between,
+            64,
+            Some(65),
+            64
+        ));
+        assert!(realised_yes_in_range(
+            ThresholdDirection::Between,
+            64,
+            Some(65),
+            65
+        ));
+        assert!(!realised_yes_in_range(
+            ThresholdDirection::Between,
+            64,
+            Some(65),
+            63
+        ));
+        assert!(!realised_yes_in_range(
+            ThresholdDirection::Between,
+            64,
+            Some(65),
+            66
+        ));
+    }
+
+    #[test]
+    fn twc_cli_disagreement_marks_the_backtest_untrusted() {
+        use weather_forecast::TempAgreement;
+        assert_eq!(
+            backtest_trust(false, true, TempAgreement::Match),
+            BacktestTrust::Trusted
+        );
+        assert_eq!(
+            backtest_trust(false, true, TempAgreement::Differ { delta_f: 1 }),
+            BacktestTrust::Untrusted("sources_disagree")
+        );
+        assert_eq!(
+            backtest_trust(false, true, TempAgreement::MissingTwc),
+            BacktestTrust::Untrusted("twc_unavailable")
+        );
+        // NWS-stated markets still trust CLI when TWC has no row.
+        assert_eq!(
+            backtest_trust(true, false, TempAgreement::MissingTwc),
+            BacktestTrust::Trusted
+        );
+        assert_eq!(
+            backtest_trust(false, false, TempAgreement::MissingTwc),
+            BacktestTrust::Untrusted("settlement_source_unstated")
+        );
+    }
+
+    #[test]
+    fn annotate_twc_trust_flags_a_one_degree_gap() {
+        use weather_forecast::TwcObservation;
+        let date = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let mut joined = JoinedDecision {
+            row: row(
+                TempStat::DailyHigh,
+                ThresholdDirection::AtOrAbove,
+                50,
+                date,
+                dec!(0.6),
+                58,
+            ),
+            realised_temp_f: 58,
+            realised_yes: true,
+            trust: BacktestTrust::Unverified,
+        };
+        let obs = TwcObservation {
+            date,
+            icao: "KNYC".into(),
+            cli_id: "NYC".into(),
+            city: "New York City".into(),
+            max_temp_f: Some(59),
+            min_temp_f: Some(43),
+            status: "official".into(),
+        };
+        annotate_twc_trust(&mut joined, Some(&obs));
+        assert_eq!(joined.trust, BacktestTrust::Untrusted("sources_disagree"));
+
+        let same = TwcObservation {
+            max_temp_f: Some(58),
+            ..obs
+        };
+        annotate_twc_trust(&mut joined, Some(&same));
+        assert_eq!(joined.trust, BacktestTrust::Trusted);
     }
 
     #[test]
@@ -668,11 +877,13 @@ mod tests {
                 row: r1,
                 realised_temp_f: 80,
                 realised_yes: true,
+                trust: crate::BacktestTrust::Unverified,
             },
             JoinedDecision {
                 row: r2,
                 realised_temp_f: 65,
                 realised_yes: false,
+                trust: crate::BacktestTrust::Unverified,
             },
         ];
         let m = metrics(&j);
@@ -704,6 +915,7 @@ mod tests {
             ),
             realised_temp_f: 80,
             realised_yes: y,
+            trust: crate::BacktestTrust::Unverified,
         };
         let j = vec![
             mk(dec!(0.0), false),  // bucket 0
@@ -810,6 +1022,7 @@ mod tests {
                 row: r,
                 realised_temp_f: 80,
                 realised_yes: true,
+                trust: crate::BacktestTrust::Unverified,
             }
         };
 
@@ -840,6 +1053,7 @@ mod tests {
             ),
             realised_temp_f: 80,
             realised_yes: true,
+            trust: crate::BacktestTrust::Unverified,
         };
         let d1 = NaiveDate::from_ymd_opt(2026, 7, 4).unwrap();
         let d2 = NaiveDate::from_ymd_opt(2026, 7, 5).unwrap();
@@ -872,6 +1086,7 @@ mod tests {
                 row: r,
                 realised_temp_f: 80,
                 realised_yes: true,
+                trust: crate::BacktestTrust::Unverified,
             }
         };
         // GEFS emitted first (days before settlement), metar_lock later.
@@ -911,6 +1126,7 @@ mod tests {
                 row: r,
                 realised_temp_f: 80,
                 realised_yes: true,
+                trust: crate::BacktestTrust::Unverified,
             }
         };
         let deduped = dedupe_joined_by_opportunity(&[
@@ -936,6 +1152,7 @@ mod tests {
             ),
             realised_temp_f: 80,
             realised_yes: true,
+            trust: crate::BacktestTrust::Unverified,
         };
         trade_row.row.decision = "trade".to_string();
         let mut no_trade_row = trade_row.clone();
@@ -960,6 +1177,7 @@ mod tests {
             ),
             realised_temp_f: 80,
             realised_yes: true,
+            trust: crate::BacktestTrust::Unverified,
         };
         static_row.row.sigma_source = "static".to_string();
         let mut gefs_row = static_row.clone();

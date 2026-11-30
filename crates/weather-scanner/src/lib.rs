@@ -6,8 +6,13 @@
 //! via a `cursor` field, and accepts `series_ticker=...&status=open`.
 
 pub mod candles;
+pub mod settlement;
 
 pub use candles::{BookOhlc, Candlestick, CandlesticksResponse, PeriodInterval, TradeOhlc};
+pub use settlement::{
+    cli_product_from_rules, is_city_daily_temperature_series, sources_disagree,
+    stated_settlement_source, stated_source_from_refs, SettlementSourceRef, StatedSettlementSource,
+};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -17,7 +22,10 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 use weather_config::AppConfig;
-use weather_types::{KalshiMarket, TempStat, ThresholdDirection, WeatherThreshold};
+use weather_types::{
+    lookup_city, lookup_cli_product, lookup_series, KalshiMarket, TempStat, ThresholdDirection,
+    WeatherThreshold,
+};
 
 #[derive(Debug, Error)]
 pub enum ScannerError {
@@ -114,6 +122,45 @@ impl KalshiClient {
         Ok(out)
     }
 
+    /// One open market, if the series has any. Used by series discovery so
+    /// we can read `rules_primary` without paging the whole ladder.
+    pub async fn peek_open_market(
+        &self,
+        series_ticker: &str,
+    ) -> Result<Option<RawMarket>, ScannerError> {
+        let url = format!(
+            "{}/markets?series_ticker={}&status=open&limit=1",
+            self.base_url, series_ticker
+        );
+        let bytes = self.get_with_retry(&url).await?;
+        let page: MarketsResponse = serde_json::from_slice(&bytes)?;
+        Ok(page.markets.into_iter().next())
+    }
+
+    /// Full series catalog. Kalshi returns the climate category in one
+    /// page today; we still follow `cursor` when it is present.
+    pub async fn list_series(&self) -> Result<Vec<RawSeries>, ScannerError> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        const MAX_PAGES: usize = 20;
+        for _ in 0..MAX_PAGES {
+            let mut url = format!("{}/series?limit=500", self.base_url);
+            if let Some(c) = &cursor {
+                url.push_str("&cursor=");
+                url.push_str(&urlencoding_cursor(c));
+            }
+            let bytes = self.get_with_retry(&url).await?;
+            let page: SeriesListResponse = serde_json::from_slice(&bytes)?;
+            let n = page.series.len();
+            out.extend(page.series);
+            match page.cursor {
+                Some(c) if !c.is_empty() && n > 0 => cursor = Some(c),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
     /// Fetch all open markets for `series_ticker`, auto-paginating through
     /// the cursor field until Kalshi returns an empty cursor.
     pub async fn list_open_markets_in_series(
@@ -178,8 +225,82 @@ impl KalshiClient {
 
 pub struct MarketScanner {
     client: KalshiClient,
+    /// Fallback series used when discovery is off or the catalog request fails.
     series_tickers: Vec<String>,
+    /// When true, refresh asks Kalshi which daily high/low series are open
+    /// instead of trusting `series_tickers` alone.
+    discover_daily_temperature: bool,
     state: Arc<RwLock<Vec<TrackedMarket>>>,
+}
+
+/// One open daily temperature series, after we have read its rules.
+#[derive(Debug, Clone)]
+pub struct DiscoveredSeries {
+    pub series_ticker: String,
+    pub city_code: Option<String>,
+    pub icao: Option<&'static str>,
+    pub cli_product: Option<String>,
+    pub series_source: StatedSettlementSource,
+    pub rules_source: StatedSettlementSource,
+    /// `false` when the station in the rules is not in the city table.
+    /// Those series are logged and not traded.
+    pub mapped: bool,
+}
+
+/// Ask Kalshi for every open daily city high/low series and resolve each
+/// one to a station. Unmapped stations come back with `mapped = false`.
+pub async fn discover_open_temperature_series(
+    client: &KalshiClient,
+) -> Result<Vec<DiscoveredSeries>, ScannerError> {
+    let catalog = client.list_series().await?;
+    let mut out = Vec::new();
+    for series in catalog {
+        if !is_city_daily_temperature_series(&series.ticker, &series.frequency) {
+            continue;
+        }
+        let sample = match client.peek_open_market(&series.ticker).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(series = %series.ticker, error = %e, "open-market peek failed");
+                continue;
+            }
+        };
+        let Some(sample) = sample else {
+            continue;
+        };
+        let series_source = stated_source_from_refs(&series.settlement_sources);
+        let rules_source = stated_settlement_source(&sample.rules_primary);
+        let cli_product = cli_product_from_rules(&sample.rules_primary);
+        let mapped_city = lookup_series(&series.ticker)
+            .map(|(city, _)| city)
+            .or_else(|| cli_product.as_deref().and_then(lookup_cli_product));
+        out.push(DiscoveredSeries {
+            series_ticker: series.ticker,
+            city_code: mapped_city.map(|c| c.kalshi_code.to_string()),
+            icao: mapped_city.map(|c| c.icao),
+            cli_product,
+            series_source,
+            rules_source,
+            mapped: mapped_city.is_some(),
+        });
+    }
+    Ok(out)
+}
+
+fn urlencoding_cursor(cursor: &str) -> String {
+    // Cursors are opaque. Percent-encode the characters that would break
+    // the query string; leave the rest alone so we don't double-encode
+    // a cursor Kalshi already encoded.
+    let mut out = String::with_capacity(cursor.len());
+    for b in cursor.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 impl MarketScanner {
@@ -187,7 +308,68 @@ impl MarketScanner {
         Self {
             client: KalshiClient::new(config.kalshi.base_url().to_string()),
             series_tickers: config.scanner.series_tickers.clone(),
+            discover_daily_temperature: config.scanner.discover_daily_temperature,
             state: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    /// Series to scan this pass. Discovery wins when it returns at least
+    /// one mapped open series; otherwise we fall back to the configured
+    /// list (or the full station table if that list is empty).
+    async fn series_to_scan(&self) -> Vec<String> {
+        if self.discover_daily_temperature {
+            match discover_open_temperature_series(&self.client).await {
+                Ok(found) => {
+                    let mut mapped = Vec::new();
+                    for d in &found {
+                        if sources_disagree(&d.rules_source, &d.series_source) {
+                            warn!(
+                                series = %d.series_ticker,
+                                rules = %d.rules_source,
+                                series_meta = %d.series_source,
+                                "settlement source disagreement between market rules and series metadata"
+                            );
+                        }
+                        if d.mapped {
+                            info!(
+                                series = %d.series_ticker,
+                                city = d.city_code.as_deref().unwrap_or(""),
+                                station = d.icao.unwrap_or(""),
+                                cli = d.cli_product.as_deref().unwrap_or(""),
+                                settlement = %d.rules_source,
+                                "settlement source"
+                            );
+                            mapped.push(d.series_ticker.clone());
+                        } else {
+                            warn!(
+                                series = %d.series_ticker,
+                                cli = d.cli_product.as_deref().unwrap_or(""),
+                                settlement = %d.rules_source,
+                                "open daily temperature series has no station mapping; skipping"
+                            );
+                        }
+                    }
+                    if !mapped.is_empty() {
+                        info!(
+                            count = mapped.len(),
+                            "discovered open daily temperature series"
+                        );
+                        return mapped;
+                    }
+                    warn!("temperature series discovery returned no mapped series; using configured fallback");
+                }
+                Err(e) => {
+                    warn!(error = %e, "temperature series discovery failed; using configured fallback");
+                }
+            }
+        }
+        if self.series_tickers.is_empty() {
+            weather_types::all_mapped_series()
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            self.series_tickers.clone()
         }
     }
 
@@ -195,8 +377,9 @@ impl MarketScanner {
     /// into a `WeatherThreshold`, and store the union. Returns the count of
     /// tracked markets.
     pub async fn refresh(&self) -> Result<usize, ScannerError> {
+        let series_list = self.series_to_scan().await;
         let mut tracked = Vec::new();
-        for series in &self.series_tickers {
+        for series in &series_list {
             let raws = match self.client.list_open_markets_in_series(series).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -205,10 +388,28 @@ impl MarketScanner {
                 }
             };
             let before = tracked.len();
+            let mut logged_source = false;
             for raw in raws {
-                // Unsupported shapes (between-bins, custom strikes) parse as
-                // None and silently skip.
-                if let Some(threshold) = parse_weather_threshold(&raw.ticker, &raw.strike_type) {
+                if !logged_source {
+                    let source = stated_settlement_source(&raw.rules_primary);
+                    let cli = cli_product_from_rules(&raw.rules_primary);
+                    info!(
+                        series,
+                        settlement = %source,
+                        cli = cli.as_deref().unwrap_or(""),
+                        "market settlement source"
+                    );
+                    if matches!(source, StatedSettlementSource::Unstated) {
+                        warn!(series, "market rules did not name a settlement source");
+                    }
+                    logged_source = true;
+                }
+                if let Some(threshold) = parse_weather_threshold_with_bounds(
+                    &raw.ticker,
+                    &raw.strike_type,
+                    raw.floor_strike,
+                    raw.cap_strike,
+                ) {
                     let market = raw.into_market();
                     tracked.push(TrackedMarket { market, threshold });
                 }
@@ -233,16 +434,31 @@ impl MarketScanner {
 // ─── Ticker parser ─────────────────────────────────────────────────────────
 
 /// Parse a Kalshi temperature high/low market ticker + strike type into a
-/// `WeatherThreshold`. Returns None for unsupported shapes:
-///   - between-bins (`-B<n>.5`, `strike_type=between`)
-///   - custom-strike multi-leg events
-///   - non-temperature series
+/// `WeatherThreshold`. Returns None for custom-strike multi-leg events and
+/// non-temperature series.
 ///
-/// Examples (real, from demo-api 2026-04-26):
+/// Between-bins (`-B<n>.5`, `strike_type=between`) are the middle rungs of
+/// the 6-bracket ladder. `B64.5` is the inclusive integer range 64°–65°.
+/// When the market payload carries `floor_strike` / `cap_strike`, those
+/// win over the ticker encoding.
+///
+/// Examples:
 ///   - "KXHIGHNY-26APR27-T69" + "greater" → high ≥ 70°F
 ///   - "KXHIGHNY-26APR27-T62" + "less"    → high ≤ 61°F
-///   - "KXLOWLAX-26APR27-T55" + "greater" → low  ≥ 56°F
+///   - "KXLOWTNYC-26DEC01-T41" + "greater" → low ≥ 42°F
+///   - "KXHIGHNY-26DEC01-B44.5" + "between" → high in 44°..=45°
 pub fn parse_weather_threshold(ticker: &str, strike_type: &str) -> Option<WeatherThreshold> {
+    parse_weather_threshold_with_bounds(ticker, strike_type, None, None)
+}
+
+/// [`parse_weather_threshold`] plus the numeric strike bounds Kalshi sends
+/// on the market (`floor_strike`, `cap_strike`).
+pub fn parse_weather_threshold_with_bounds(
+    ticker: &str,
+    strike_type: &str,
+    floor_strike: Option<f64>,
+    cap_strike: Option<f64>,
+) -> Option<WeatherThreshold> {
     // Layout: <series_ticker>-<YYMMDD>-<strike_part>
     let mut parts = ticker.splitn(3, '-');
     let series = parts.next()?;
@@ -252,7 +468,19 @@ pub fn parse_weather_threshold(ticker: &str, strike_type: &str) -> Option<Weathe
     let (stat, city) = parse_series(series)?;
     let date = parse_kalshi_date(date_part)?;
 
-    let strike_part = strike_part.strip_prefix('T')?; // bins (B...) and custom strikes return None.
+    if strike_type == "between" {
+        let (low, high) = between_bounds(strike_part, floor_strike, cap_strike)?;
+        return Some(WeatherThreshold {
+            city,
+            stat,
+            direction: ThresholdDirection::Between,
+            temperature_f: low,
+            range_high_f: Some(high),
+            date,
+        });
+    }
+
+    let strike_part = strike_part.strip_prefix('T')?;
     let n: i32 = strike_part.parse().ok()?;
     let direction = match strike_type {
         "greater" => ThresholdDirection::AtOrAbove,
@@ -264,6 +492,7 @@ pub fn parse_weather_threshold(ticker: &str, strike_type: &str) -> Option<Weathe
     let temperature_f = match direction {
         ThresholdDirection::AtOrAbove => n + 1,
         ThresholdDirection::AtOrBelow => n - 1,
+        ThresholdDirection::Between => return None,
     };
 
     Some(WeatherThreshold {
@@ -271,18 +500,61 @@ pub fn parse_weather_threshold(ticker: &str, strike_type: &str) -> Option<Weathe
         stat,
         direction,
         temperature_f,
+        range_high_f: None,
         date,
     })
 }
 
-fn parse_series(series: &str) -> Option<(TempStat, String)> {
-    if let Some(city) = series.strip_prefix("KXHIGH") {
-        Some((TempStat::DailyHigh, city.to_string()))
-    } else {
-        series
-            .strip_prefix("KXLOW")
-            .map(|city| (TempStat::DailyLow, city.to_string()))
+/// Inclusive integer bounds of a between-bin. API floor/cap win when both
+/// are present; otherwise `B64.5` means 64..=65.
+fn between_bounds(
+    strike_part: &str,
+    floor_strike: Option<f64>,
+    cap_strike: Option<f64>,
+) -> Option<(i32, i32)> {
+    if let (Some(lo), Some(hi)) = (floor_strike, cap_strike) {
+        if lo.is_finite() && hi.is_finite() {
+            let low = lo.round() as i32;
+            let high = hi.round() as i32;
+            if high >= low {
+                return Some((low, high));
+            }
+        }
     }
+    let rest = strike_part.strip_prefix('B')?;
+    let mid: f64 = rest.parse().ok()?;
+    if !mid.is_finite() {
+        return None;
+    }
+    let low = mid.floor() as i32;
+    Some((low, low + 1))
+}
+
+fn parse_series(series: &str) -> Option<(TempStat, String)> {
+    if let Some((city, stat)) = lookup_series(series) {
+        return Some((stat, city.kalshi_code.to_string()));
+    }
+    // Unknown series: strip the longest temperature prefix and keep the
+    // suffix so the strategy can log `unknown_city` instead of dropping
+    // the market as an unparsable ticker. Aliases (`NYC` → `NY`) collapse
+    // when the suffix is already in the station table.
+    let (stat, rest) = if let Some(rest) = series.strip_prefix("KXHIGHT") {
+        (TempStat::DailyHigh, rest)
+    } else if let Some(rest) = series.strip_prefix("KXHIGH") {
+        (TempStat::DailyHigh, rest)
+    } else if let Some(rest) = series.strip_prefix("KXLOWT") {
+        (TempStat::DailyLow, rest)
+    } else {
+        let rest = series.strip_prefix("KXLOW")?;
+        (TempStat::DailyLow, rest)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let city = lookup_city(rest)
+        .map(|c| c.kalshi_code.to_string())
+        .unwrap_or_else(|| rest.to_string());
+    Some((stat, city))
 }
 
 /// "26APR27" → 2026-04-27. Kalshi uses two-digit year + uppercase 3-letter
@@ -321,6 +593,26 @@ struct MarketsResponse {
     markets: Vec<RawMarket>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SeriesListResponse {
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    series: Vec<RawSeries>,
+}
+
+/// Subset of `GET /series` we need to discover daily temperature contracts.
+#[derive(Debug, Deserialize)]
+pub struct RawSeries {
+    pub ticker: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub frequency: String,
+    #[serde(default)]
+    pub settlement_sources: Vec<SettlementSourceRef>,
+}
+
 /// Subset of fields we consume from Kalshi's `/markets` response.
 /// Prices and volume come back as JSON strings (e.g. `"0.4500"`); we use
 /// `Option` to distinguish missing fields from explicit zero.
@@ -333,6 +625,19 @@ pub struct RawMarket {
     pub close_time: DateTime<Utc>,
     pub status: String,
     pub strike_type: String,
+
+    /// Publisher named in the contract rules ("according to The Weather
+    /// Company", NWS climatological report, ...). Empty on older fixtures.
+    #[serde(default)]
+    pub rules_primary: String,
+
+    /// Inclusive lower strike for between-bins, and the ticker strike for
+    /// "greater" tails. JSON number, not a string.
+    #[serde(default)]
+    pub floor_strike: Option<f64>,
+    /// Inclusive upper strike for between-bins and "less" tails.
+    #[serde(default)]
+    pub cap_strike: Option<f64>,
 
     /// Settlement outcome for finalized markets: `"yes"` or `"no"`. Absent
     /// (`None`) for open / active markets.
@@ -491,10 +796,53 @@ mod tests {
     }
 
     #[test]
-    fn skips_between_bin_markets_for_v1() {
-        // B-prefix bins are valid Kalshi shapes but not yet modeled. They
-        // should return None, not panic — scanner silently skips.
-        assert!(parse_weather_threshold("KXHIGHNY-26APR27-B64.5", "between").is_none());
+    fn parses_between_bin_as_inclusive_two_degree_range() {
+        // Live ladder (KXHIGHNY-26DEC01): B44.5 / floor 44 / cap 45 /
+        // yes_sub_title "44° to 45°". The fixture ticker is the same shape.
+        let t = parse_weather_threshold("KXHIGHNY-26APR27-B64.5", "between").unwrap();
+        assert_eq!(t.city, "NY");
+        assert_eq!(t.stat, TempStat::DailyHigh);
+        assert_eq!(t.direction, ThresholdDirection::Between);
+        assert_eq!(t.temperature_f, 64);
+        assert_eq!(t.range_high_f, Some(65));
+        assert_eq!(t.date, NaiveDate::from_ymd_opt(2026, 4, 27).unwrap());
+    }
+
+    #[test]
+    fn between_bounds_prefer_floor_and_cap_from_the_market() {
+        let t = parse_weather_threshold_with_bounds(
+            "KXHIGHNY-26DEC01-B44.5",
+            "between",
+            Some(44.0),
+            Some(45.0),
+        )
+        .unwrap();
+        assert_eq!(t.temperature_f, 44);
+        assert_eq!(t.range_high_f, Some(45));
+    }
+
+    #[test]
+    fn parses_live_low_series_ticker_onto_the_original_city() {
+        // KXLOWNY has no open markets. The live NYC low series is KXLOWTNYC.
+        let t = parse_weather_threshold("KXLOWTNYC-26DEC01-T41", "greater").unwrap();
+        assert_eq!(t.city, "NY");
+        assert_eq!(t.stat, TempStat::DailyLow);
+        assert_eq!(t.direction, ThresholdDirection::AtOrAbove);
+        assert_eq!(t.temperature_f, 42);
+    }
+
+    #[test]
+    fn parses_expanded_city_series() {
+        let t = parse_weather_threshold("KXHIGHTDAL-26DEC01-B75.5", "between").unwrap();
+        assert_eq!(t.city, "DFW");
+        assert_eq!(t.stat, TempStat::DailyHigh);
+        assert_eq!(t.temperature_f, 75);
+        assert_eq!(t.range_high_f, Some(76));
+
+        let low = parse_weather_threshold("KXLOWTPHX-26DEC01-T57", "less").unwrap();
+        assert_eq!(low.city, "PHX");
+        assert_eq!(low.stat, TempStat::DailyLow);
+        assert_eq!(low.temperature_f, 56);
     }
 
     #[test]

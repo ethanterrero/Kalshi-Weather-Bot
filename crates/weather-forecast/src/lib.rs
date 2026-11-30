@@ -15,11 +15,18 @@
 //! `weather-pricing::sigma_for_horizon` — comes from GEFS via Open-Meteo's
 //! `/v1/ensemble` endpoint. See the [`gefs`] module.
 
+pub mod asos;
 pub mod cli;
 pub mod gefs;
 pub mod historical_forecast;
 pub mod metar;
 pub mod twc;
+
+pub use asos::{
+    celsius_to_fahrenheit, iem_station_id, merge_samples, official_extreme, parse_iem_1min_csv,
+    parse_metar_t_group, round_half_away_from_zero, AsosError, IemAsosClient, OfficialExtreme,
+    TempSample,
+};
 
 pub use cli::{parse_cli_json, CliError, CliReport, IemCliClient};
 pub use gefs::{

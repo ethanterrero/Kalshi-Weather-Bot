@@ -19,10 +19,16 @@ path = "src/bin/reconcile.rs"
 name = "twc-validate"
 path = "src/bin/twc_validate.rs"
 
+[[bin]]
+name = "nowcast-replay"
+path = "src/bin/nowcast_replay.rs"
+
 [dependencies]
+weather-config = { path = "../weather-config" }
 weather-forecast = { path = "../weather-forecast" }
 weather-pricing = { path = "../weather-pricing" }
 weather-scanner = { path = "../weather-scanner" }
+weather-strategy = { path = "../weather-strategy" }
 weather-types = { path = "../weather-types" }
 
 anyhow = { workspace = true }

@@ -196,9 +196,18 @@ pub fn parse_observations_json(payload: &str) -> Result<Vec<MetarObservation>, M
             continue;
         };
         let quality = QualityFlag::parse(temp.quality_control.as_deref());
+        // The API value is often a whole degree Celsius. The METAR T-group
+        // carries tenths, which is what the 5-minute settlement mean is
+        // built from when 1-minute ASOS has not arrived yet.
+        let celsius = feat
+            .properties
+            .raw_message
+            .as_deref()
+            .and_then(crate::asos::parse_metar_t_group)
+            .unwrap_or(value_c);
         out.push(MetarObservation {
             timestamp: feat.properties.timestamp,
-            temperature_f: celsius_to_fahrenheit(value_c),
+            temperature_f: crate::asos::celsius_to_fahrenheit(celsius),
             quality,
         });
     }
@@ -269,10 +278,6 @@ fn extreme_f(
     })
 }
 
-fn celsius_to_fahrenheit(c: f64) -> f64 {
-    c * 9.0 / 5.0 + 32.0
-}
-
 // ─── Wire-format types (GeoJSON FeatureCollection) ───────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -290,6 +295,8 @@ struct FeatureProperties {
     timestamp: DateTime<Utc>,
     #[serde(default)]
     temperature: Option<RawMeasurement>,
+    #[serde(rename = "rawMessage", default)]
+    raw_message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
